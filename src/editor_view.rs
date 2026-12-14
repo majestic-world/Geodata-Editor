@@ -33,11 +33,19 @@ use crate::{
     unreal::{PackageLoader, SourceMap, VisualBatch, VisualBlend, VisualMaterialState},
 };
 
+mod frame_probe;
 mod loading;
 mod overlays;
 
+#[cfg(all(windows, feature = "gpui-viewport"))]
+mod gpui_viewport;
+
 /// Opens the standalone editor over the map's collision context.
 pub fn run_editor(options: EditorOptions) -> Result<()> {
+    #[cfg(all(windows, feature = "gpui-viewport"))]
+    if options.input.is_some() {
+        return gpui_viewport::run(options);
+    }
     let memory = editor::load_memory();
     let open_requested = options.input.is_some();
     let source_map = welcome_source_map(&options);
@@ -60,21 +68,19 @@ pub fn run_editor(options: EditorOptions) -> Result<()> {
         .run(move |event, target| {
             target.set_control_flow(ControlFlow::Poll);
             match event {
-                Event::WindowEvent { window_id, event }
-                    if window_id == editor.preview.window.id() =>
-                {
+                Event::WindowEvent { window_id, event } if window_id == editor.host.window.id() => {
                     let egui_response = editor
-                        .preview
+                        .host
                         .egui_state
-                        .on_window_event(editor.preview.window.as_ref(), &event);
+                        .on_window_event(editor.host.window.as_ref(), &event);
                     if egui_response.repaint {
-                        editor.preview.window.request_redraw();
+                        editor.host.window.request_redraw();
                     }
                     match event {
                         WindowEvent::CloseRequested => target.exit(),
                         WindowEvent::Resized(size) => editor.preview.resize(size),
                         WindowEvent::ScaleFactorChanged { .. } => {
-                            editor.preview.resize(editor.preview.window.inner_size())
+                            editor.preview.resize(editor.host.window.inner_size())
                         }
                         WindowEvent::RedrawRequested => {
                             editor.preview.update();
@@ -101,7 +107,7 @@ pub fn run_editor(options: EditorOptions) -> Result<()> {
                     }
                 }
                 Event::DeviceEvent { event, .. } => editor.preview.device_input(&event),
-                Event::AboutToWait => editor.preview.window.request_redraw(),
+                Event::AboutToWait => editor.host.window.request_redraw(),
                 _ => {}
             }
         })
@@ -224,7 +230,6 @@ const MOUSE_ELEVATION_SENSITIVITY: f32 = 0.0012;
 const NORMAL_MOVE_SPEED: f32 = 0.08;
 
 struct Preview {
-    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -249,17 +254,21 @@ struct Preview {
     source_map: SourceMap,
     collision_meshes: CollisionMeshes,
     ui: PreviewUi,
+}
+
+struct LegacyHost {
+    window: Arc<Window>,
     egui_context: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
 }
 
-impl Preview {
+impl LegacyHost {
     async fn new(
         event_loop: &EventLoop<()>,
         source_map: SourceMap,
         theme: EditorTheme,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Preview)> {
         let window = Arc::new(
             WindowBuilder::new()
                 .with_title(WINDOW_TITLE)
@@ -275,6 +284,43 @@ impl Preview {
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|error| AppError::InvalidData(format!("can't create GPU surface: {error}")))?;
+        let preview =
+            Preview::new(instance, surface, size, source_map, Some((&window, theme))).await?;
+        let egui_context = egui::Context::default();
+        apply_editor_theme(&egui_context, theme);
+        let egui_state = egui_winit::State::new(
+            egui_context.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &preview.device,
+            preview.config.format,
+            Some(DEPTH_FORMAT),
+            MSAA_SAMPLE_COUNT,
+        );
+        Ok((
+            Self {
+                window,
+                egui_context,
+                egui_state,
+                egui_renderer,
+            },
+            preview,
+        ))
+    }
+}
+
+impl Preview {
+    async fn new(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        size: PhysicalSize<u32>,
+        source_map: SourceMap,
+        splash: Option<(&Window, EditorTheme)>,
+    ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -325,8 +371,10 @@ impl Preview {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-        window.set_visible(true);
-        let _ = present_loading_screen(&window, &surface, &device, &queue, &config, theme);
+        if let Some((window, theme)) = splash {
+            window.set_visible(true);
+            let _ = present_loading_screen(window, &surface, &device, &queue, &config, theme);
+        }
 
         let origin = map_origin(source_map.bounds);
         let camera = Camera::for_bounds(source_map.bounds);
@@ -366,20 +414,7 @@ impl Preview {
         let msaa_view = create_msaa_view(&device, &config);
         let collision_meshes = CollisionMeshes::new(&device, &source_map, origin);
 
-        let egui_context = egui::Context::default();
-        egui_context.set_visuals(egui::Visuals::dark());
-        let egui_state = egui_winit::State::new(
-            egui_context.clone(),
-            egui::ViewportId::ROOT,
-            window.as_ref(),
-            Some(window.scale_factor() as f32),
-            None,
-        );
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, Some(DEPTH_FORMAT), MSAA_SAMPLE_COUNT);
-
         Ok(Self {
-            window,
             surface,
             device: Arc::new(device),
             queue: Arc::new(queue),
@@ -404,9 +439,6 @@ impl Preview {
             source_map,
             collision_meshes,
             ui: PreviewUi::default(),
-            egui_context,
-            egui_state,
-            egui_renderer,
         })
     }
 
@@ -422,7 +454,7 @@ impl Preview {
         self.msaa_view = create_msaa_view(&self.device, &self.config);
     }
 
-    fn camera_input(&mut self, event: &WindowEvent) {
+    fn camera_input(&mut self, window: &Window, event: &WindowEvent) {
         if let WindowEvent::KeyboardInput { event, .. } = event {
             if event.state == ElementState::Pressed
                 && !event.repeat
@@ -431,12 +463,8 @@ impl Preview {
                 self.ui.wireframe = !self.ui.wireframe;
             }
         }
-        self.input.handle(
-            event,
-            &mut self.camera,
-            self.source_map.bounds,
-            self.window.as_ref(),
-        );
+        self.input
+            .handle(event, &mut self.camera, self.source_map.bounds, window);
     }
 
     fn device_input(&mut self, event: &DeviceEvent) {
@@ -573,8 +601,10 @@ fn present_loading_screen(
     Ok(())
 }
 
-struct EditorView {
+struct EditorView<H = LegacyHost> {
     preview: Preview,
+    probe: Option<frame_probe::FrameProbe>,
+    host: H,
     document: Document,
     loaded: bool,
     has_context: bool,
@@ -837,9 +867,30 @@ impl EditorView {
         options: EditorOptions,
         memory: EditorMemory,
     ) -> Result<Self> {
+        let (host, preview) = LegacyHost::new(event_loop, source_map, memory.theme).await?;
+        Ok(Self::with_host(
+            host,
+            preview,
+            document,
+            loaded,
+            package_count,
+            options,
+            memory,
+        ))
+    }
+}
+
+impl<H> EditorView<H> {
+    fn with_host(
+        host: H,
+        preview: Preview,
+        document: Document,
+        loaded: bool,
+        package_count: usize,
+        options: EditorOptions,
+        memory: EditorMemory,
+    ) -> Self {
         let theme = memory.theme;
-        let preview = Preview::new(event_loop, source_map, theme).await?;
-        apply_editor_theme(&preview.egui_context, theme);
         let mut ui = EditorUi {
             open_path: options
                 .input
@@ -869,6 +920,8 @@ impl EditorView {
         let overlays = overlays::OverlayMeshes::new(&preview.device);
         let mut view = Self {
             preview,
+            host,
+            probe: frame_probe::FrameProbe::requested(),
             document,
             loaded,
             has_context: loaded,
@@ -885,9 +938,11 @@ impl EditorView {
             view.refresh_editor_meshes();
             let _ = view.persist_memory();
         }
-        Ok(view)
+        view
     }
+}
 
+impl EditorView {
     fn input(&mut self, event: WindowEvent, canvas_input: bool) {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.ui.last_cursor = Some(*position);
@@ -1014,7 +1069,7 @@ impl EditorView {
                 }
             }
         }
-        self.preview.camera_input(&event);
+        self.preview.camera_input(&self.host.window, &event);
     }
 
     fn render(&mut self) -> std::result::Result<(), wgpu::SurfaceError> {
@@ -1025,19 +1080,73 @@ impl EditorView {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let raw_input = self
-            .preview
+            .host
             .egui_state
-            .take_egui_input(self.preview.window.as_ref());
-        let context = self.preview.egui_context.clone();
+            .take_egui_input(self.host.window.as_ref());
+        let context = self.host.egui_context.clone();
         let full_output = context.run(raw_input, |context| self.draw_ui(context));
         if self.loaded && self.overlays.needs_icons(&self.ui) {
             self.refresh_editor_meshes();
         }
         let viewport = viewport_pixels(
             self.viewport,
-            self.preview.window.scale_factor() as f32,
+            self.host.window.scale_factor() as f32,
             [self.preview.config.width, self.preview.config.height],
         );
+        self.host
+            .egui_state
+            .handle_platform_output(self.host.window.as_ref(), full_output.platform_output);
+        for (id, delta) in &full_output.textures_delta.set {
+            self.host.egui_renderer.update_texture(
+                &self.preview.device,
+                &self.preview.queue,
+                *id,
+                delta,
+            );
+        }
+        let paint_jobs = context.tessellate(full_output.shapes, full_output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.preview.config.width, self.preview.config.height],
+            pixels_per_point: self.host.window.scale_factor() as f32,
+        };
+        let mut encoder =
+            self.preview
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("editor-frame"),
+                });
+        let user_commands = self.host.egui_renderer.update_buffers(
+            &self.preview.device,
+            &self.preview.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen,
+        );
+        self.draw_scene(&mut encoder, &view, viewport, |host, pass| {
+            host.egui_renderer.render(pass, &paint_jobs, &screen);
+        });
+        self.preview.queue.submit(
+            user_commands
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+        output.present();
+        for id in &full_output.textures_delta.free {
+            self.host.egui_renderer.free_texture(id);
+        }
+        Ok(())
+    }
+}
+
+impl<H> EditorView<H> {
+    fn draw_scene<'a>(
+        &'a mut self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        view: &'a wgpu::TextureView,
+        viewport: egui::Rect,
+        paint_ui: impl FnOnce(&'a H, &mut wgpu::RenderPass<'a>),
+    ) {
+        self.sweep(viewport);
         let uniform = CameraUniform::new(
             self.preview
                 .camera
@@ -1049,35 +1158,6 @@ impl EditorView {
             0,
             bytemuck::bytes_of(&uniform),
         );
-        self.preview
-            .egui_state
-            .handle_platform_output(self.preview.window.as_ref(), full_output.platform_output);
-        for (id, delta) in &full_output.textures_delta.set {
-            self.preview.egui_renderer.update_texture(
-                &self.preview.device,
-                &self.preview.queue,
-                *id,
-                delta,
-            );
-        }
-        let paint_jobs = context.tessellate(full_output.shapes, full_output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.preview.config.width, self.preview.config.height],
-            pixels_per_point: self.preview.window.scale_factor() as f32,
-        };
-        let mut encoder =
-            self.preview
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("editor-frame"),
-                });
-        let user_commands = self.preview.egui_renderer.update_buffers(
-            &self.preview.device,
-            &self.preview.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen,
-        );
         if self.ui.textured_view {
             if let Some(scene) = &mut self.textured_scene {
                 scene.update_view(&uniform.view_projection, self.preview.camera.forward());
@@ -1088,7 +1168,7 @@ impl EditorView {
                 label: Some("editor-render-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.preview.msaa_view,
-                    resolve_target: Some(&view),
+                    resolve_target: Some(view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         // The multisampled samples are only needed for the
@@ -1163,22 +1243,12 @@ impl EditorView {
                 0.0,
                 1.0,
             );
-            self.preview
-                .egui_renderer
-                .render(&mut pass, &paint_jobs, &screen);
+            paint_ui(&self.host, &mut pass);
         }
-        self.preview.queue.submit(
-            user_commands
-                .into_iter()
-                .chain(std::iter::once(encoder.finish())),
-        );
-        output.present();
-        for id in &full_output.textures_delta.free {
-            self.preview.egui_renderer.free_texture(id);
-        }
-        Ok(())
     }
+}
 
+impl EditorView {
     fn draw_ui(&mut self, context: &egui::Context) {
         let mut action = EditorAction::None;
         let mut visual_changed = false;
@@ -1570,7 +1640,7 @@ impl EditorView {
     }
 
     fn start_project_picker(&mut self, kind: ProjectPicker) {
-        let dialog = AsyncFileDialog::new().set_parent(self.preview.window.as_ref());
+        let dialog = AsyncFileDialog::new().set_parent(self.host.window.as_ref());
         let (dialog, current) = match kind {
             ProjectPicker::Client => (
                 dialog.set_title("Selecionar cliente Lineage II"),
@@ -2029,7 +2099,9 @@ impl EditorView {
         )
         .on_hover_text(status);
     }
+}
 
+impl<H> EditorView<H> {
     fn apply(&mut self, action: EditorAction) {
         if self.loading.is_project_loading()
             && !matches!(action, EditorAction::None | EditorAction::OpenProject)
@@ -2315,15 +2387,23 @@ impl EditorView {
             &self.ui,
         );
     }
+}
 
+impl EditorView {
     fn pick(&self) -> Option<LayerAddress> {
         let position = self.ui.last_cursor?;
         let viewport = viewport_pixels(
             self.viewport,
-            self.preview.window.scale_factor() as f32,
+            self.host.window.scale_factor() as f32,
             [self.preview.config.width, self.preview.config.height],
         );
-        let [x, y] = viewport_ndc(viewport, egui::pos2(position.x as f32, position.y as f32))?;
+        self.pick_in(viewport, egui::pos2(position.x as f32, position.y as f32))
+    }
+}
+
+impl<H> EditorView<H> {
+    fn pick_in(&self, viewport: egui::Rect, point: egui::Pos2) -> Option<LayerAddress> {
+        let [x, y] = viewport_ndc(viewport, point)?;
         let width = viewport.width();
         let height = viewport.height();
         let forward = self.preview.camera.forward();

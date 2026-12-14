@@ -141,7 +141,7 @@ impl LoadingState {
     }
 }
 
-impl EditorView {
+impl<H> EditorView<H> {
     pub(super) fn open_project(&mut self) {
         if self.loading.is_busy() || self.pending_picker.is_some() {
             return;
