@@ -187,6 +187,7 @@ impl SampleSupport {
 
 struct Preview {
     surface: wgpu::Surface<'static>,
+    adapter_info: wgpu::AdapterInfo,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     config: wgpu::SurfaceConfiguration,
@@ -223,7 +224,11 @@ impl Preview {
                 force_fallback_adapter: false,
             })
             .await
-            .ok_or_else(|| AppError::Missing("no compatible graphics adapter found".into()))?;
+            .ok_or_else(|| {
+                AppError::Missing(
+                    "Nenhuma GPU compatível com a API gráfica selecionada para o mapa.".into(),
+                )
+            })?;
         let capabilities = surface.get_capabilities(&adapter);
         let format = capabilities
             .formats
@@ -304,6 +309,7 @@ impl Preview {
 
         Ok(Self {
             surface,
+            adapter_info: adapter.get_info(),
             device: Arc::new(device),
             queue: Arc::new(queue),
             config,

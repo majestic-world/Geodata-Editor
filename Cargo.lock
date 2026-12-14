@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "geodata-editor"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "async-channel",
  "baseview",

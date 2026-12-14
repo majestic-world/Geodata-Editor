@@ -34,6 +34,17 @@ Abra `GeodataEditor.exe`, selecione a pasta do cliente, o mapa **Normal** ou **C
 
 Edite a célula no **Inspector**. `Ctrl+S` cria um backup `.bak` e salva no arquivo aberto.
 
+O editor tenta iniciar o mapa com **DirectX 12**. Se a inicialização falhar, tenta as demais APIs disponíveis. Se o projeto carregar mas o mapa ficar vazio, clique na mensagem do rodapé para consultar a GPU, a API gráfica e o estado do quadro.
+
+Para testar uma API específica sem troca automática, feche o editor e execute no PowerShell, na pasta do programa:
+
+```powershell
+$env:WGPU_BACKEND = "dx12"  # ou "vulkan"
+.\GeodataEditor.exe
+```
+
+Para voltar à seleção automática, remova a variável com `Remove-Item Env:WGPU_BACKEND` antes de abrir o editor novamente.
+
 ## Build
 
 Requisitos: [Rust](./rust-toolchain.toml) via rustup, Visual Studio Build Tools com C++/MSVC, Windows SDK com `fxc.exe` e Make.

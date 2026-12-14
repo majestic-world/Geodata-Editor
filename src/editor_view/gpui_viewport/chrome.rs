@@ -210,7 +210,26 @@ impl Workspace {
             Command::Menu => self.overlay = open_menu.then_some(Overlay::Menu),
             Command::Help => self.overlay = Some(Overlay::Help),
             Command::Status => {
-                self.overlay = Some(Overlay::Status(view.session.ui.status.clone().into()))
+                let preview = &view.preview;
+                let gpu = &preview.adapter_info;
+                let frame = match &view.frames.surface_error {
+                    Some(error) => format!("Falha ao obter quadro: {error:?}"),
+                    None if view.frames.displayed.is_some() => {
+                        "Quadro enviado para exibição".into()
+                    }
+                    None => "Aguardando o primeiro quadro".into(),
+                };
+                let message = format!(
+                    "{}\n\nMapa: {} · {} × {} · MSAA {}×\nGPU: {}\n{}",
+                    view.session.ui.status,
+                    gpu.backend.to_str(),
+                    view.viewport.width() as u32,
+                    view.viewport.height() as u32,
+                    preview.samples,
+                    gpu.name,
+                    frame,
+                );
+                self.overlay = Some(Overlay::Status(message.into()));
             }
             Command::Dismiss => {
                 view.session.resolve_flavour(false);

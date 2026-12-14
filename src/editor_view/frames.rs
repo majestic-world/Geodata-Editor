@@ -14,6 +14,7 @@ pub(super) enum Paint {
 #[derive(Default)]
 pub(super) struct Frames {
     pub(super) displayed: Option<Camera>,
+    pub(super) surface_error: Option<wgpu::SurfaceError>,
     damaged: bool,
     next: Option<Instant>,
 }
@@ -47,6 +48,7 @@ impl Frames {
 
     pub(super) fn presented(&mut self, camera: Camera, start: Instant, fps: u32) {
         self.displayed = Some(camera);
+        self.surface_error = None;
         self.damaged = false;
         self.next = if fps == 0 {
             None

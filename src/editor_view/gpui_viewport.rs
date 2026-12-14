@@ -185,16 +185,38 @@ impl Workspace {
         tx: async_channel::Sender<()>,
     ) -> Result<EditorView> {
         let (child, handle) = native::Child::attach(window, tx.clone())?;
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(handle)
-            .map_err(|e| AppError::InvalidData(e.to_string()))?;
-        let preview = pollster::block_on(Preview::new(
-            instance,
-            surface,
-            PhysicalSize::new(1, 1),
-            welcome_source_map(&options),
-        ))?;
+        let open_preview = |backends| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends,
+                ..Default::default()
+            });
+            let surface = instance
+                .create_surface(handle.clone())
+                .map_err(|e| AppError::InvalidData(e.to_string()))?;
+            pollster::block_on(Preview::new(
+                instance,
+                surface,
+                PhysicalSize::new(1, 1),
+                welcome_source_map(&options),
+            ))
+        };
+        // Vulkan can initialize successfully yet leave the Win32 child blank.
+        // Only probe other drivers if DX12 fails, unless explicitly requested.
+        let preview = match wgpu::util::backend_bits_from_env() {
+            Some(backends) if backends.is_empty() => {
+                return Err(AppError::InvalidArgument(
+                    "WGPU_BACKEND inválido. Use dx12 ou vulkan, ou remova a variável.".into(),
+                ));
+            }
+            Some(backends) => open_preview(backends)?,
+            None => open_preview(wgpu::Backends::DX12).or_else(|dx12| {
+                open_preview(wgpu::Backends::all() - wgpu::Backends::DX12).map_err(|other| {
+                    AppError::InvalidData(format!(
+                        "Falha ao iniciar o mapa. DirectX 12: {dx12}. Outras APIs: {other}"
+                    ))
+                })
+            })?,
+        };
         let direct = options.input.is_some();
         let mut view = EditorView::with_host(child, preview, options, editor::load_memory());
         if view.preview.supports_samples(view.rendering.samples) {
@@ -492,16 +514,20 @@ impl Workspace {
         }
         let output = match view.preview.surface.get_current_texture() {
             Ok(output) => output,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                view.preview.resize(size);
+            Err(error) => {
+                match error {
+                    wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost => {
+                        view.preview.resize(size);
+                    }
+                    wgpu::SurfaceError::Timeout => {}
+                    wgpu::SurfaceError::OutOfMemory => {
+                        return Err(AppError::InvalidData(error.to_string()));
+                    }
+                }
+                view.frames.surface_error = Some(error);
                 window.request_animation_frame();
                 return Ok(());
             }
-            Err(wgpu::SurfaceError::Timeout) => {
-                window.request_animation_frame();
-                return Ok(());
-            }
-            Err(e) => return Err(AppError::InvalidData(e.to_string())),
         };
         let target = output.texture.create_view(&Default::default());
         let mut encoder = view
