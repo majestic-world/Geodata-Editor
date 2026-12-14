@@ -78,7 +78,10 @@ impl Workspace {
             return;
         }
         if event.keystroke.modifiers.control && matches!(key, "s" | "o" | "z" | "y") {
-            self.commit_number(cx);
+            // Only Save includes a draft. Committing before Redo would fork the history.
+            if key == "s" {
+                self.commit_number(cx);
+            }
             return;
         }
         cx.stop_propagation();

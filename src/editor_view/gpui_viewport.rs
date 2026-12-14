@@ -90,7 +90,7 @@ enum Overlay {
 
 type View = EditorView;
 struct Workspace {
-    view: Result<View>,
+    view: std::result::Result<View, (AppError, editor::EditorTheme)>,
     tab: Tab,
     collapsed: std::collections::HashSet<&'static str>,
     panel_width: f32,
@@ -147,7 +147,8 @@ impl Workspace {
             }
         })
         .detach();
-        let view = Self::attach(options, window, tx);
+        let view =
+            Self::attach(options, window, tx).map_err(|error| (error, editor::load_memory().theme));
         Self {
             view,
             focus,
@@ -469,8 +470,8 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = match &mut self.view {
             Ok(view) => view,
-            Err(error) => {
-                let p = Palette::from(editor::load_memory().theme);
+            Err((error, theme)) => {
+                let p = Palette::from(*theme);
                 return div()
                     .size_full()
                     .bg(p.bg)
@@ -479,7 +480,8 @@ impl Render for Workspace {
                     .into_any_element();
             }
         };
-        let p = Palette::from(view.session.ui.theme);
+        let theme = view.session.ui.theme;
+        let p = Palette::from(theme);
         let root = column()
             .size_full()
             .bg(p.bg)
@@ -557,7 +559,7 @@ impl Render for Workspace {
                         this.update(cx, |this, cx| {
                             if let Err(error) = this.frame(bounds, cover, window) {
                                 this.release();
-                                this.view = Err(error);
+                                this.view = Err((error, theme));
                                 cx.notify();
                             }
                         });

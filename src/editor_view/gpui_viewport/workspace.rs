@@ -340,7 +340,7 @@ impl Workspace {
             .w(px(8.))
             .h_full()
             .cursor(CursorStyle::ResizeLeftRight)
-            .child(div().w(px(2.)).rounded(px(1.)).h(px(36.)).bg(p.muted))
+            .child(div().w(px(2.)).rounded(px(1.)).h(px(36.)).bg(p.line))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
