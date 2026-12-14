@@ -37,7 +37,7 @@ mod frame_probe;
 mod loading;
 mod overlays;
 mod session;
-use session::EditorSession;
+use session::{EditorSession, Number};
 
 #[cfg(all(windows, feature = "gpui-viewport"))]
 mod gpui_viewport;
@@ -6080,6 +6080,70 @@ mod tests {
     }
 
     #[test]
+    fn inspector_coordinates_masks_and_missing_layers_never_edit_a_previous_target() {
+        let mut session = EditorSession::new(
+            Document::blank(),
+            true,
+            EditorUi {
+                selection_hidden: true,
+                brush_width: 1,
+                brush_height: 1,
+                ..Default::default()
+            },
+        );
+        session.number(Number::Width, 300);
+        session.number(Number::Depth, 0);
+        assert_eq!((session.ui.brush_width, session.ui.brush_height), (256, 1));
+        session.number(Number::X, 2500);
+        session.number(Number::Y, -9);
+        let point = LayerAddress::new(2047, 0, 0);
+        assert_eq!(session.ui.selected, point);
+        for mask in 0..=15 {
+            session.apply(EditorAction::ApplyPreset(mask));
+            assert_eq!(session.document.cell(point).unwrap().nswe, mask);
+        }
+        session.number(Number::Height, 20000);
+        assert_eq!(
+            session.document.cell(point).unwrap().height,
+            l2j::MAX_EDITABLE_HEIGHT
+        );
+        session.number(Number::Height, -20000);
+        assert_eq!(
+            session.document.cell(point).unwrap().height,
+            l2j::MIN_EDITABLE_HEIGHT
+        );
+        session.select_current_block_cells();
+        assert_eq!(editor_active_selection_count(&session.ui), 64);
+        session.number(Number::X, 20);
+        assert_eq!(editor_active_selection_count(&session.ui), 1);
+        session.number(Number::Height, 81);
+        assert_eq!(
+            session
+                .document
+                .cell(LayerAddress::new(20, 0, 0))
+                .unwrap()
+                .height,
+            80
+        );
+        session.max_layer_count = 2;
+        session.number(Number::Layer, 1);
+        assert!(session.ui.selection_hidden);
+        session.apply(EditorAction::SetHeight(128));
+        session.apply(EditorAction::ApplyPreset(0));
+        assert_eq!(
+            session.document.cell(LayerAddress::new(20, 0, 0)),
+            Some(Layer {
+                height: 80,
+                nswe: 15
+            })
+        );
+        assert_eq!(
+            session.document.cell(point).unwrap().height,
+            l2j::MIN_EDITABLE_HEIGHT
+        );
+    }
+
+    #[test]
     fn session_selects_an_inclusive_rectangle_and_cancels_a_chord_in_both_orders() {
         let mut session = EditorSession::new(
             Document::blank(),
@@ -6418,7 +6482,32 @@ mod tests {
     }
 
     #[test]
-    fn l2j_pick_selects_the_frontmost_multilayer_surface() {
+    fn editing_a_floor_tracks_its_index_across_reordering_and_history() {
+        let mut session = EditorSession::new(two_floors(), true, EditorUi::default());
+        session.number(Number::Layer, 1);
+        session.number(Number::Height, -64);
+        assert_eq!(session.ui.selected.layer, 0);
+        session.apply(EditorAction::Undo);
+        assert_eq!(session.ui.selected.layer, 1);
+        session.apply(EditorAction::Redo);
+        session.apply(EditorAction::ApplyPreset(3));
+        assert_eq!(
+            session.document.cell(LayerAddress::new(0, 0, 0)).unwrap(),
+            Layer {
+                height: -64,
+                nswe: 3
+            }
+        );
+        assert_eq!(
+            session.document.cell(LayerAddress::new(0, 0, 1)).unwrap(),
+            Layer {
+                height: 0,
+                nswe: 15
+            }
+        );
+    }
+
+    fn two_floors() -> Document {
         let mut bytes = Vec::with_capacity(crate::l2j::BLOCK_COUNT * 3 + 130);
         bytes.push(2);
         for column in 0..64 {
@@ -6435,7 +6524,12 @@ mod tests {
             bytes.push(0);
             bytes.extend_from_slice(&0_i16.to_le_bytes());
         }
-        let document = Document::from_bytes(bytes).expect("synthetic multilayer L2J is valid");
+        Document::from_bytes(bytes).expect("synthetic multilayer L2J is valid")
+    }
+
+    #[test]
+    fn l2j_pick_selects_the_frontmost_multilayer_surface() {
+        let document = two_floors();
         let bounds = Box3::new(
             Vec3::new(0.0, -100.0, 0.0),
             Vec3::new(32_768.0, 1_000.0, 32_768.0),

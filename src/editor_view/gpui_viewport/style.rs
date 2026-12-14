@@ -96,6 +96,7 @@ macro_rules! glyphs {
 }
 
 glyphs! {
+    Plus: "M4 12h16M12 4v16",
     Check: "M4 13l5 5L20 6", Right: "M9 6l6 6-6 6",
     Target: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M12 1v6M12 17v6M1 12h6M17 12h6M12 12h.1",
     Grid: "M3 3h18v18H3zM3 9h18M3 15h18M9 3v18M15 3v18",

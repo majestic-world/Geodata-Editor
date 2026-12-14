@@ -208,10 +208,6 @@ impl EditableBlock {
                         AppError::InvalidArgument("invalid multilayer cell layer".into())
                     })?;
                 cell.height = height;
-                // The L2J layer order is height order.  Keep it canonical
-                // after a manual edit so readers consistently find the floor
-                // before higher platforms in a multilayer column.
-                layers[start..end].sort_by_key(|entry| entry.height);
                 Ok(())
             }
         }
@@ -299,6 +295,8 @@ struct EditOperation {
     label: String,
     before: Vec<(usize, EditableBlock)>,
     after: Vec<(usize, EditableBlock)>,
+    // Sorted layer index -> original index, only for columns that moved.
+    floor_order: BTreeMap<(usize, usize), Vec<usize>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -515,6 +513,7 @@ impl Document {
     ) -> Result<HeightEditResult> {
         let height = normalize_editable_height(requested_height)?;
         let mut before = BTreeMap::new();
+        let mut floor_order = BTreeMap::new();
         let mut result = HeightEditResult {
             height,
             ..HeightEditResult::default()
@@ -553,9 +552,27 @@ impl Document {
                 .is_ok()
             {
                 result.changed_cells += 1;
+                if self.blocks[block].current.layer_count(column) > 1 {
+                    floor_order.entry((block, column)).or_insert_with(Vec::new);
+                }
             }
         }
-        self.commit(label.into(), before);
+        // Defer sorting until all targets have been addressed in their original order.
+        floor_order.retain(|&(block, column), order| {
+            let EditableBlock::Multilayer { offsets, layers } = &mut self.blocks[block].current
+            else {
+                unreachable!()
+            };
+            let floors = &mut layers[offsets[column] as usize..offsets[column + 1] as usize];
+            if floors.is_sorted_by_key(|cell| cell.height) {
+                return false;
+            }
+            order.extend(0..floors.len());
+            order.sort_by_key(|&index| floors[index].height);
+            floors.sort_by_key(|cell| cell.height);
+            true
+        });
+        self.commit_with_order(label.into(), before, floor_order);
         Ok(result)
     }
 
@@ -982,7 +999,36 @@ impl Document {
             .or_insert_with(|| self.blocks[index].current.clone());
     }
 
+    pub(crate) fn follow_floor(&self, cell: &mut LayerAddress, undo: bool) {
+        let history = if undo { &self.redo } else { &self.undo };
+        let Some(operation) = history.last() else {
+            return;
+        };
+        let Some(key) = cell_location(cell.x, cell.y) else {
+            return;
+        };
+        if let Some(order) = operation.floor_order.get(&key) {
+            let next = if undo {
+                order.get(cell.layer).copied()
+            } else {
+                order.iter().position(|&layer| layer == cell.layer)
+            };
+            if let Some(layer) = next {
+                cell.layer = layer;
+            }
+        }
+    }
+
     fn commit(&mut self, label: String, before: BTreeMap<usize, EditableBlock>) {
+        self.commit_with_order(label, before, BTreeMap::new());
+    }
+
+    fn commit_with_order(
+        &mut self,
+        label: String,
+        before: BTreeMap<usize, EditableBlock>,
+        floor_order: BTreeMap<(usize, usize), Vec<usize>>,
+    ) {
         let mut before = before.into_iter().collect::<Vec<_>>();
         before.retain(|(index, block)| self.blocks[*index].current != *block);
         if before.is_empty() {
@@ -1003,6 +1049,7 @@ impl Document {
         }
         self.undo.push(EditOperation {
             label,
+            floor_order,
             before,
             after,
         });

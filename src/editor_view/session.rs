@@ -1,6 +1,85 @@
 //! Document commands shared by toolbar, menus and keyboard.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Number {
+    X,
+    Y,
+    Layer,
+    Width,
+    Depth,
+    Height,
+}
+impl Number {
+    pub(super) fn step(self) -> i32 {
+        if self == Self::Height {
+            i32::from(l2j::HEIGHT_STEP)
+        } else {
+            1
+        }
+    }
+}
+impl EditorSession {
+    pub(super) fn value(&self, field: Number) -> i32 {
+        match field {
+            Number::X => self.ui.selected.x as i32,
+            Number::Y => self.ui.selected.y as i32,
+            Number::Width => self.ui.brush_width as i32,
+            Number::Depth => self.ui.brush_height as i32,
+            Number::Layer => self.ui.visible_layer as i32,
+            Number::Height => self
+                .document
+                .cell(self.ui.selected)
+                .map_or(0, |cell| i32::from(cell.height)),
+        }
+    }
+    pub(super) fn number(&mut self, field: Number, value: i32) {
+        if !self.loaded {
+            return;
+        }
+        let ui = &mut self.ui;
+        match field {
+            Number::X => ui.selected.x = value.clamp(0, l2j::MAP_CELLS as i32 - 1) as usize,
+            Number::Y => ui.selected.y = value.clamp(0, l2j::MAP_CELLS as i32 - 1) as usize,
+            Number::Layer => {
+                ui.visible_layer = value.clamp(0, self.max_layer_count as i32 - 1) as usize;
+                ui.selected.layer = ui.visible_layer;
+            }
+            Number::Width => {
+                ui.brush_width = value.clamp(1, 256) as usize;
+                return;
+            }
+            Number::Depth => {
+                ui.brush_height = value.clamp(1, 256) as usize;
+                return;
+            }
+            Number::Height => {
+                self.apply(EditorAction::SetHeight(value.clamp(
+                    i32::from(l2j::MIN_EDITABLE_HEIGHT),
+                    i32::from(l2j::MAX_EDITABLE_HEIGHT),
+                )));
+                return;
+            }
+        }
+        ui.selection.clear();
+        ui.line_start = None;
+        ui.rectangle_start = None;
+        ui.selection_hidden = !self
+            .document
+            .cell(ui.selected)
+            .is_some_and(|cell| cell.height != NULL_HEIGHT);
+        ui.status = if ui.selection_hidden {
+            "A camada visível não existe nesta coluna.".into()
+        } else {
+            format!(
+                "Geo {}, {} · L{}",
+                ui.selected.x, ui.selected.y, ui.selected.layer
+            )
+        };
+        self.overlay_dirty = true;
+    }
+}
+
 pub(super) struct EditorSession {
     pub(super) document: Document,
     pub(super) loaded: bool,
@@ -50,11 +129,13 @@ impl EditorSession {
             EditorAction::Save => self.save_opened_file(),
             EditorAction::Undo => {
                 if self.document.undo() {
+                    self.follow_floors(true);
                     self.after_edit("Operação desfeita.");
                 }
             }
             EditorAction::Redo => {
                 if self.document.redo() {
+                    self.follow_floors(false);
                     self.after_edit("Operação refeita.");
                 }
             }
@@ -81,14 +162,16 @@ impl EditorSession {
     }
 
     fn apply_preset(&mut self, mask: u8) {
-        let targets = self.edit_targets();
+        let targets = Self::edit_targets(&self.ui);
         if targets.is_empty() {
             self.ui.status = "Selecione uma célula antes de aplicar um preset.".into();
             return;
         }
-        let result = self
-            .document
-            .force_set_nswe(targets, mask, format!("Preset NSWE {mask:04b}"));
+        let result = self.document.force_set_nswe(
+            targets.iter().copied(),
+            mask,
+            format!("Preset NSWE {mask:04b}"),
+        );
         if result.changed_cells == 0 {
             self.ui.status = if result.rejected_links.is_empty() {
                 "As células selecionadas já usavam esse preset.".into()
@@ -104,13 +187,13 @@ impl EditorSession {
     }
 
     fn apply_height(&mut self, requested_height: i32) {
-        let targets = self.edit_targets();
+        let targets = Self::edit_targets(&self.ui);
         if targets.is_empty() {
             self.ui.status = "Selecione uma célula antes de alterar a altura.".into();
             return;
         }
         match self.document.set_height(
-            targets,
+            targets.iter().copied(),
             requested_height,
             format!("Altura {requested_height}"),
         ) {
@@ -124,6 +207,7 @@ impl EditorSession {
                         result.rejected_cells.join(" | ")
                     };
                 } else {
+                    self.follow_floors(false);
                     self.after_edit(&format!(
                         "Altura {} aplicada: {} células{}.",
                         result.height,
@@ -143,18 +227,14 @@ impl EditorSession {
         }
     }
 
-    fn edit_targets(&self) -> Vec<LayerAddress> {
-        if self.ui.selection_hidden {
-            return Vec::new();
+    fn edit_targets(ui: &EditorUi) -> &[LayerAddress] {
+        if ui.selection_hidden {
+            &[]
+        } else if ui.selection.is_empty() {
+            std::slice::from_ref(&ui.selected)
+        } else {
+            &ui.selection
         }
-        if !self.ui.selection.is_empty() {
-            return self.ui.selection.clone();
-        }
-        vec![LayerAddress::new(
-            self.ui.selected.x,
-            self.ui.selected.y,
-            self.ui.visible_layer,
-        )]
     }
 
     pub(super) fn select_brush_area(&mut self, center: LayerAddress) {
@@ -301,6 +381,14 @@ impl EditorSession {
             }
             Err(error) => self.ui.status = format!("Falha ao salvar: {error}"),
         }
+    }
+
+    fn follow_floors(&mut self, undo: bool) {
+        self.document.follow_floor(&mut self.ui.selected, undo);
+        for address in &mut self.ui.selection {
+            self.document.follow_floor(address, undo);
+        }
+        self.ui.visible_layer = self.ui.selected.layer;
     }
 
     fn after_edit(&mut self, status: &str) {

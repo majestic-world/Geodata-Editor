@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{Animation, AnimationExt, AnyElement, Div, SharedString, WindowControlArea};
 
-use super::super::ProjectPicker;
+use super::super::{BrushAnchor, Number, ProjectPicker};
 use super::{style::*, *};
 use crate::editor::{EditorTheme, MapType};
 
@@ -25,6 +25,13 @@ pub(super) enum Command {
     Section(&'static str),
     Show(workspace::Display),
     Home,
+    Step(Number, i32),
+    Edit(EditorAction),
+    Anchor(BrushAnchor),
+    Arrows,
+    Layer(usize),
+    Block,
+    Clear,
     Status,
 }
 
@@ -139,6 +146,14 @@ impl View {
                     && self.session.picker.is_none()
                     && self.session.ui.pending_flavour.is_none()
             }
+            Command::Step(Number::Height, _) | Command::Edit(_) | Command::Clear => {
+                ready && !self.session.ui.selection_hidden
+            }
+            Command::Step(_, _)
+            | Command::Anchor(_)
+            | Command::Arrows
+            | Command::Layer(_)
+            | Command::Block => ready,
             Command::Textures | Command::Home => ready,
             Command::Show(item) => ready && self.display_enabled(item),
             _ => true,
@@ -212,6 +227,17 @@ impl Workspace {
                 view.apply(EditorAction::Save);
                 self.overlay = Some(Overlay::Status);
             }
+            Command::Layer(layer) => view.session.number(Number::Layer, layer as i32),
+            Command::Step(field, step) => view
+                .session
+                .number(field, view.session.value(field) + field.step() * step),
+            Command::Arrows => view.session.ui.keyboard_height_adjust ^= true,
+            Command::Block => {
+                view.session.select_current_block_cells();
+            }
+            Command::Anchor(anchor) => view.session.ui.brush_anchor = anchor,
+            Command::Clear => view.session.clear_active_selection(),
+            Command::Edit(edit) => view.apply(edit),
             Command::Undo => view.apply(EditorAction::Undo),
             Command::Redo => view.apply(EditorAction::Redo),
             Command::Theme => {

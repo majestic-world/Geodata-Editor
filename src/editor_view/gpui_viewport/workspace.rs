@@ -305,21 +305,7 @@ impl Workspace {
                         format!("{} pacotes de contexto", view.package_count),
                     )),
             ),
-            Tab::Inspector => (
-                "inspector-scroll",
-                self.section(view, "Seleção", Icon::Target, cx, |_| {
-                    column()
-                        .gap_2()
-                        .child(caption(
-                            p,
-                            format!(
-                                "{} células selecionadas",
-                                editor_active_selection_count(&view.session.ui)
-                            ),
-                        ))
-                        .child("Clique no mapa para escolher a célula ativa.")
-                }),
-            ),
+            Tab::Inspector => ("inspector-scroll", self.inspector(view, cx)),
         };
         column()
             .w(px(width))
@@ -363,6 +349,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drag_number(event, cx);
         if self.resizing && event.pressed_button == Some(MouseButton::Left) {
             self.panel_width = (f32::from(window.viewport_size().width - event.position.x) - 16.)
                 .clamp(320., 560.);

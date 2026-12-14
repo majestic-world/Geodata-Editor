@@ -5,7 +5,9 @@ mod workspace;
 use chrome::{Button, Command, Kind};
 use style::{Icon, MONO, Palette, column, row};
 use workspace::Tab;
+mod inspector;
 mod native;
+mod numbers;
 mod project;
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
@@ -39,7 +41,7 @@ pub(super) fn run(options: EditorOptions) -> Result<()> {
                 cx.quit();
                 return;
             }
-            let bounds = Bounds::centered(None, size(px(1474.), px(952.)), cx);
+            let bounds = Bounds::centered(None, size(px(1469.), px(949.)), cx);
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -82,6 +84,7 @@ struct Workspace {
     collapsed: std::collections::HashSet<&'static str>,
     panel_width: f32,
     resizing: bool,
+    draft: Option<numbers::Draft>,
     tip: Option<(Point<Pixels>, gpui::SharedString)>,
     hover_task: Option<gpui::Task<()>>,
     focus: FocusHandle,
@@ -140,6 +143,7 @@ impl Workspace {
             collapsed: Default::default(),
             panel_width: 352.,
             resizing: false,
+            draft: None,
             overlay: None,
             tip: None,
             hover_task: None,
@@ -186,6 +190,7 @@ impl Workspace {
 
     fn release(&mut self) {
         self.resizing = false;
+        self.draft = None;
         self.look = None;
         if let Ok(view) = &mut self.view {
             view.preview.input = CameraInput::default();
@@ -244,6 +249,14 @@ impl Workspace {
             "d" => KeyCode::KeyD,
             "q" => KeyCode::KeyQ,
             "e" => KeyCode::KeyE,
+            "up" | "down" if down && view.session.ui.keyboard_height_adjust => {
+                self.execute(
+                    Command::Step(super::Number::Height, if key == "up" { 1 } else { -1 }),
+                    window,
+                    cx,
+                );
+                return;
+            }
             "home" if down => {
                 view.preview.camera.reset(view.preview.source_map.bounds);
                 cx.notify();
@@ -502,11 +515,11 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(Self::drag))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.resizing = false),
+                cx.listener(|this, _, window, cx| this.end_drag(window, cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.resizing = false),
+                cx.listener(|this, _, window, cx| this.end_drag(window, cx)),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.key(&event.keystroke.key, true, window, cx)
