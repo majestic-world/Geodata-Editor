@@ -1168,7 +1168,7 @@ impl<H> EditorView<H> {
         viewport: Viewport,
         paint_ui: impl FnOnce(&'a H, &mut wgpu::RenderPass<'a>),
     ) {
-        if self.session.overlay_dirty {
+        if self.session.overlay_dirty || self.overlays.needs_icons(&self.session.ui) {
             self.refresh_editor_meshes();
         }
         self.sweep(viewport);
@@ -3814,6 +3814,19 @@ impl CameraInput {
         }
     }
 
+    fn set_button(&mut self, session: &mut EditorSession, right: bool, down: bool) {
+        if right {
+            self.right_pressed = down;
+        } else {
+            self.left_pressed = down;
+        }
+        self.update_dual_button_navigation();
+        if self.dual_button_navigation {
+            session.ui.pending_plain_selection = false;
+            session.ui.rectangle_start = None;
+            session.pending_line = None;
+        }
+    }
     fn update_dual_button_navigation(&mut self) {
         if self.left_pressed && self.right_pressed {
             self.dual_button_navigation = true;
@@ -6064,6 +6077,45 @@ mod tests {
             editor_cell_color(Layer { height: 0, nswe: 0 }, true),
             [255, 235, 0, 255]
         );
+    }
+
+    #[test]
+    fn session_selects_an_inclusive_rectangle_and_cancels_a_chord_in_both_orders() {
+        let mut session = EditorSession::new(
+            Document::blank(),
+            true,
+            EditorUi {
+                selection_hidden: true,
+                brush_width: 1,
+                brush_height: 1,
+                ..Default::default()
+            },
+        );
+        let start = LayerAddress::new(20, 40, 0);
+        let end = LayerAddress::new(21, 42, 0);
+        session.begin_selection(Some(start), true, false);
+        session.finish_selection(Some(end));
+        assert_eq!(session.ui.selection.len(), 6);
+        assert!(session.ui.selection.contains(&start));
+        assert!(session.ui.selection.contains(&end));
+        for right_first in [false, true] {
+            let mut input = CameraInput::default();
+            if right_first {
+                input.set_button(&mut session, true, true);
+            }
+            input.set_button(&mut session, false, true);
+            if !input.uses_left_for_vertical_navigation() {
+                session.begin_selection(Some(start), true, false);
+            }
+            if !right_first {
+                input.set_button(&mut session, true, true);
+            }
+            input.set_button(&mut session, right_first, false);
+            input.set_button(&mut session, !right_first, false);
+            session.finish_selection(Some(LayerAddress::new(24, 44, 0)));
+            assert_eq!(session.ui.selection.len(), 6);
+            assert_eq!(session.ui.selected, end);
+        }
     }
 
     #[test]

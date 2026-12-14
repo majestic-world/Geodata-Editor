@@ -96,6 +96,11 @@ macro_rules! glyphs {
 }
 
 glyphs! {
+    Check: "M4 13l5 5L20 6", Right: "M9 6l6 6-6 6",
+    Target: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M12 1v6M12 17v6M1 12h6M17 12h6M12 12h.1",
+    Grid: "M3 3h18v18H3zM3 9h18M3 15h18M9 3v18M15 3v18",
+    Eye: "M2 12Q12 -4 22 12 12 28 2 12M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+    Compass: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 16l2-6 6-2-2 6z",
     File: "M5 2h9l5 5v15H5zM14 2v6h5M9 13h6M9 17h5",
     More: "M5 12h.5m6.5 0h.5m6.5 0h.5",
     Arrow: "M3 12h18m-7-7 7 7-7 7",

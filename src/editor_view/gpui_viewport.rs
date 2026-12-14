@@ -1,8 +1,10 @@
 //! Single-window editor shell and native viewport routing.
 mod chrome;
 mod style;
+mod workspace;
 use chrome::{Button, Command, Kind};
 use style::{Icon, MONO, Palette, column, row};
+use workspace::Tab;
 mod native;
 mod project;
 
@@ -37,7 +39,7 @@ pub(super) fn run(options: EditorOptions) -> Result<()> {
                 cx.quit();
                 return;
             }
-            let bounds = Bounds::centered(None, size(px(1437.), px(900.)), cx);
+            let bounds = Bounds::centered(None, size(px(1474.), px(952.)), cx);
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -76,7 +78,10 @@ enum Overlay {
 type View = EditorView<native::Child>;
 struct Workspace {
     view: Result<View>,
-    project_panel: bool,
+    tab: Tab,
+    collapsed: std::collections::HashSet<&'static str>,
+    panel_width: f32,
+    resizing: bool,
     tip: Option<(Point<Pixels>, gpui::SharedString)>,
     hover_task: Option<gpui::Task<()>>,
     focus: FocusHandle,
@@ -131,7 +136,10 @@ impl Workspace {
         Self {
             view,
             focus,
-            project_panel: false,
+            tab: Tab::Inspector,
+            collapsed: Default::default(),
+            panel_width: 352.,
+            resizing: false,
             overlay: None,
             tip: None,
             hover_task: None,
@@ -177,11 +185,13 @@ impl Workspace {
     }
 
     fn release(&mut self) {
+        self.resizing = false;
         self.look = None;
         if let Ok(view) = &mut self.view {
             view.preview.input = CameraInput::default();
             view.session.ui.pending_plain_selection = false;
             view.session.ui.rectangle_start = None;
+            view.session.pending_line = None;
         }
     }
 
@@ -195,6 +205,7 @@ impl Workspace {
 
     fn key(&mut self, key: &str, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if down && key == "tab" {
+            self.release();
             if window.modifiers().shift {
                 window.focus_prev(cx)
             } else {
@@ -223,7 +234,7 @@ impl Workspace {
             self.execute(action, window, cx);
             return;
         }
-        if down && !self.focus.is_focused(window) {
+        if !view.session.loaded || (down && !self.focus.is_focused(window)) {
             return;
         }
         let code = match key {
@@ -271,8 +282,11 @@ impl Workspace {
         let Ok(view) = &mut self.view else {
             return;
         };
-        let input = &mut view.preview.input;
-        if event.button == MouseButton::Right {
+        if view.loading.is_project_loading() {
+            return;
+        }
+        let right = event.button == MouseButton::Right;
+        if right {
             match native::Look::begin(window) {
                 Ok(look) => self.look = Some(look),
                 Err(error) => {
@@ -282,13 +296,19 @@ impl Workspace {
                     return;
                 }
             }
-            input.right_pressed = true;
-            view.session.ui.pending_plain_selection = false;
-        } else {
-            input.left_pressed = true;
-            view.session.ui.pending_plain_selection = !input.uses_left_for_vertical_navigation();
         }
-        input.update_dual_button_navigation();
+        view.preview
+            .input
+            .set_button(&mut view.session, right, true);
+        if !right && !view.preview.input.uses_left_for_vertical_navigation() {
+            let hit = if event.modifiers.shift || event.modifiers.control {
+                view.hit(event.position, self.origin, window.scale_factor())
+            } else {
+                None
+            };
+            view.session
+                .begin_selection(hit, event.modifiers.shift, event.modifiers.control);
+        }
         cx.notify();
     }
 
@@ -296,27 +316,16 @@ impl Workspace {
         let Ok(view) = &mut self.view else {
             return;
         };
-        let input = &mut view.preview.input;
-        if event.button == MouseButton::Right {
-            input.right_pressed = false;
+        let right = event.button == MouseButton::Right;
+        if right {
             self.look = None;
-        } else {
-            input.left_pressed = false;
         }
-        input.update_dual_button_navigation();
-        if event.button == MouseButton::Left
-            && std::mem::take(&mut view.session.ui.pending_plain_selection)
-            && view.session.loaded
-            && !view.loading.is_project_loading()
-        {
-            let factor = window.scale_factor();
-            let x =
-                f32::from(event.position.x) * factor - (f32::from(self.origin.x) * factor).round();
-            let y =
-                f32::from(event.position.y) * factor - (f32::from(self.origin.y) * factor).round();
-            if let Some(hit) = view.pick_in(view.viewport, [x, y]) {
-                view.session.select_brush_area(hit);
-            }
+        view.preview
+            .input
+            .set_button(&mut view.session, right, false);
+        if !right && view.session.ui.pending_plain_selection && !view.loading.is_project_loading() {
+            let hit = view.hit(event.position, self.origin, window.scale_factor());
+            view.session.finish_selection(hit);
         }
         cx.notify();
     }
@@ -373,6 +382,22 @@ impl Workspace {
     }
 }
 
+impl View {
+    fn hit(
+        &self,
+        at: Point<Pixels>,
+        origin: Point<Pixels>,
+        factor: f32,
+    ) -> Option<super::LayerAddress> {
+        if self.session.ui.hide_all_blocks {
+            return None;
+        }
+        let x = f32::from(at.x) * factor - (f32::from(origin.x) * factor).round();
+        let y = f32::from(at.y) * factor - (f32::from(origin.y) * factor).round();
+        self.pick_in(self.viewport, [x, y])
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = match &mut self.view {
@@ -401,7 +426,7 @@ impl Render for Workspace {
             if view.session.ui.pending_flavour.is_some() {
                 self.overlay = Some(Overlay::Flavour);
             } else if view.session.invalid_field.is_none() {
-                self.project_panel = false;
+                self.tab = Tab::Inspector;
                 view.preview.input = CameraInput::default();
             }
         }
@@ -425,20 +450,15 @@ impl Render for Workspace {
         if moving || self.look.is_some() || view.probe.is_some() {
             window.request_animation_frame();
         }
-        let pos = camera_location(preview.source_map.bounds, preview.camera.position);
-        let cell = view.session.ui.selected;
-        let info = format!(
-            "{}    Geo {}, {}  L{}    Câmera {} {} {}",
-            preview.source_map.name, cell.x, cell.y, cell.layer, pos[0], pos[1], pos[2]
-        );
-        let status = view.session.ui.status.clone();
+        let width = f32::from(window.viewport_size().width);
+        let panel_width = self.panel_width.min((width - 396.).max(320.));
         let view = self.view.as_ref().expect("attached viewport");
         let popup = chrome::popup(self, view, window, cx);
         let cover = popup.as_ref().map(|(b, _)| *b);
         let this = cx.entity();
         let map = div()
             .flex_1()
-            .h_full()
+            .min_h_0()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::pointer_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::pointer_down))
@@ -479,6 +499,15 @@ impl Render for Workspace {
                 .size_full(),
             );
         let root = root
+            .on_mouse_move(cx.listener(Self::drag))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.resizing = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.resizing = false),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.key(&event.keystroke.key, true, window, cx)
             }))
@@ -490,39 +519,26 @@ impl Render for Workspace {
             root.child(project::welcome(view, window, cx))
         } else {
             root.child(
-                row().mx_3().gap_2().h(px(42.)).child(
-                    Button::new("textures", Command::Textures, "Texturas")
-                        .icon(Icon::Cube)
-                        .style(if view.session.ui.textured_view {
-                            Kind::Selected
-                        } else {
-                            Kind::Secondary
-                        })
-                        .draw(view, cx),
-                ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .mx_3()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .bg(p.well)
+                            .rounded(px(9.))
+                            .child(workspace::toolbar(view, width - panel_width - 32., cx))
+                            .child(map),
+                    )
+                    .child(self.split(cx))
+                    .child(self.panel(view, panel_width, cx)),
             )
-            .child(
-                div().flex().flex_1().min_h_0().child(map).child(
-                    column()
-                        .w(px(352.))
-                        .p_4()
-                        .bg(p.panel)
-                        .when(self.project_panel, |b| {
-                            b.child(project::form(view, true, cx))
-                        })
-                        .child(status),
-                ),
-            )
-            .child(
-                row()
-                    .px_3()
-                    .h(px(34.))
-                    .justify_between()
-                    .font_family(MONO)
-                    .text_size(px(12.))
-                    .child(info)
-                    .child(Button::new("status", Command::Status, "Resultado").draw(view, cx)),
-            )
+            .child(workspace::status(view, width, cx))
         };
         root.when(self.overlay.is_some(), |b| {
             b.child(div().absolute().size_full().occlude().on_mouse_down(

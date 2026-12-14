@@ -21,6 +21,10 @@ pub(super) enum Command {
     Redo,
     Theme,
     Textures,
+    Tab(Tab),
+    Section(&'static str),
+    Show(workspace::Display),
+    Home,
     Status,
 }
 
@@ -135,7 +139,8 @@ impl View {
                     && self.session.picker.is_none()
                     && self.session.ui.pending_flavour.is_none()
             }
-            Command::Textures => ready,
+            Command::Textures | Command::Home => ready,
+            Command::Show(item) => ready && self.display_enabled(item),
             _ => true,
         }
     }
@@ -192,7 +197,7 @@ impl Workspace {
             }
             Command::Open => {
                 if view.session.loaded {
-                    self.project_panel = true;
+                    self.tab = Tab::Project;
                 } else {
                     self.pick_path(ProjectPicker::Geodata, window, cx);
                 }
@@ -215,6 +220,14 @@ impl Workspace {
                     view.session.ui.status = format!("Falha ao guardar o tema: {error}");
                 }
             }
+            Command::Home => view.preview.camera.reset(view.preview.source_map.bounds),
+            Command::Tab(tab) => self.tab = tab,
+            Command::Section(title) => {
+                if !self.collapsed.remove(title) {
+                    self.collapsed.insert(title);
+                }
+            }
+            Command::Show(item) => view.toggle_display(item),
             Command::Textures => {
                 view.session.ui.textured_view = !view.session.ui.textured_view;
                 if view.session.ui.textured_view {

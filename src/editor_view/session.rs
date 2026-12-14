@@ -6,6 +6,7 @@ pub(super) struct EditorSession {
     pub(super) loaded: bool,
     pub(super) ui: EditorUi,
     pub(super) max_layer_count: usize,
+    pub(super) pending_line: Option<LayerAddress>,
     pub(super) picker: Option<ProjectPicker>,
     pub(super) invalid_field: Option<ProjectPicker>,
     pub(super) overlay_dirty: bool,
@@ -19,6 +20,7 @@ impl EditorSession {
             loaded,
             ui,
             max_layer_count,
+            pending_line: None,
             picker: None,
             invalid_field: None,
             overlay_dirty: false,
@@ -320,6 +322,31 @@ impl EditorSession {
         self.ui.status = "Seleção removida.".into();
     }
 
+    pub(super) fn begin_selection(&mut self, hit: Option<LayerAddress>, shift: bool, ctrl: bool) {
+        self.ui.pending_plain_selection = !shift && !ctrl || hit.is_some();
+        self.ui.rectangle_start = if shift && !ctrl { hit } else { None };
+        self.pending_line = if ctrl { hit } else { None };
+    }
+    pub(super) fn finish_selection(&mut self, hit: Option<LayerAddress>) {
+        if !std::mem::take(&mut self.ui.pending_plain_selection) {
+            return;
+        }
+        let start = self.ui.rectangle_start.take();
+        let line = self.pending_line.take();
+        let Some(cell) = hit else {
+            return;
+        };
+        if let Some(cell) = line {
+            self.select_line_endpoint(cell);
+            return;
+        }
+        self.ui.line_start = None;
+        match start {
+            Some(first) if first == cell => self.toggle_selection(cell),
+            Some(first) => self.select_rectangle(first, cell),
+            None => self.select_brush_area(cell),
+        }
+    }
     pub(super) fn select_rectangle(&mut self, start: LayerAddress, end: LayerAddress) {
         const MAX_SELECTION: usize = 65_536;
         let (min_x, max_x) = (start.x.min(end.x), start.x.max(end.x));
