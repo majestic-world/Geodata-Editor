@@ -6,18 +6,20 @@ use chrome::{Button, Command, Kind};
 use style::{Icon, MONO, Palette, column, row};
 use workspace::Tab;
 mod inspector;
-mod native;
+pub(super) mod native;
 mod numbers;
 mod project;
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
+use super::KeyCode;
+use dpi::PhysicalSize;
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, QuitMode, ScrollDelta, ScrollEvent, Window, WindowBounds,
     WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
-use winit::{dpi::PhysicalSize, keyboard::KeyCode};
+use windows::UI::ViewManagement::UISettings;
 use winsafe::RECT;
 
 use super::{
@@ -27,7 +29,6 @@ use super::{
 use crate::{
     editor,
     error::{AppError, Result},
-    l2j::Document,
 };
 
 pub(super) fn run(options: EditorOptions) -> Result<()> {
@@ -36,12 +37,22 @@ pub(super) fn run(options: EditorOptions) -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            if let Ok(enabled) = UISettings::new().and_then(|settings| settings.AnimationsEnabled())
+            {
+                cx.set_reduce_motion(!enabled);
+            }
             if let Err(message) = style::fonts(cx) {
                 result.replace(Some(AppError::InvalidData(message)));
                 cx.quit();
                 return;
             }
-            let bounds = Bounds::centered(None, size(px(1469.), px(949.)), cx);
+            let mut initial = size(px(1469.), px(950.));
+            if let Some(display) = cx.primary_display() {
+                let screen = display.bounds().size;
+                initial.width = initial.width.min(screen.width - px(24.));
+                initial.height = initial.height.min(screen.height - px(72.));
+            }
+            let bounds = Bounds::centered(None, initial, cx);
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -77,7 +88,7 @@ enum Overlay {
     Flavour,
 }
 
-type View = EditorView<native::Child>;
+type View = EditorView;
 struct Workspace {
     view: Result<View>,
     tab: Tab,
@@ -88,6 +99,7 @@ struct Workspace {
     tip: Option<(Point<Pixels>, gpui::SharedString)>,
     hover_task: Option<gpui::Task<()>>,
     focus: FocusHandle,
+    popup_focus: FocusHandle,
     overlay: Option<Overlay>,
     look: Option<native::Look>,
     origin: Point<Pixels>,
@@ -139,6 +151,7 @@ impl Workspace {
         Self {
             view,
             focus,
+            popup_focus: cx.focus_handle(),
             tab: Tab::Inspector,
             collapsed: Default::default(),
             panel_width: 352.,
@@ -156,7 +169,7 @@ impl Workspace {
         options: EditorOptions,
         window: &Window,
         tx: async_channel::Sender<()>,
-    ) -> Result<EditorView<native::Child>> {
+    ) -> Result<EditorView> {
         let (child, handle) = native::Child::attach(window, tx.clone())?;
         let instance = wgpu::Instance::default();
         let surface = instance
@@ -167,18 +180,9 @@ impl Workspace {
             surface,
             PhysicalSize::new(1, 1),
             welcome_source_map(&options),
-            None,
         ))?;
         let direct = options.input.is_some();
-        let mut view = EditorView::with_host(
-            child,
-            preview,
-            Document::blank(),
-            false,
-            0,
-            options,
-            editor::load_memory(),
-        );
+        let mut view = EditorView::with_host(child, preview, options, editor::load_memory());
         view.wake = Some(std::sync::Arc::new(move || {
             let _ = tx.try_send(());
         }));
@@ -211,10 +215,28 @@ impl Workspace {
     fn key(&mut self, key: &str, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if down && key == "tab" {
             self.release();
-            if window.modifiers().shift {
-                window.focus_prev(cx)
-            } else {
-                window.focus_next(cx)
+            let backward = window.modifiers().shift;
+            if self.overlay.is_some() && !self.popup_focus.contains_focused(window, cx) {
+                window.focus(&self.popup_focus, cx);
+            }
+            let mut first = None;
+            loop {
+                if backward {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                if self.overlay.is_none() || self.popup_focus.contains_focused(window, cx) {
+                    break;
+                }
+                let current = window.focused(cx);
+                if current == first {
+                    window.focus(&self.focus, cx);
+                    break;
+                }
+                if first.is_none() {
+                    first = current;
+                }
             }
             return;
         }
@@ -354,7 +376,26 @@ impl Workspace {
             return Ok(());
         };
         let factor = window.scale_factor();
-        let area = physical(bounds, factor);
+        let extent = window.viewport_size();
+        let rect = super::viewport_pixels(
+            super::Viewport {
+                x: bounds.origin.x.into(),
+                y: bounds.origin.y.into(),
+                w: bounds.size.width.into(),
+                h: bounds.size.height.into(),
+            },
+            factor,
+            [
+                (f32::from(extent.width) * factor).round() as u32,
+                (f32::from(extent.height) * factor).round() as u32,
+            ],
+        );
+        let area = RECT {
+            left: rect.x as i32,
+            top: rect.y as i32,
+            right: rect.right() as i32,
+            bottom: rect.bottom() as i32,
+        };
         view.host.layout(area, cover.map(|b| physical(b, factor)))?;
         let width = (area.right - area.left).max(0) as u32;
         let height = (area.bottom - area.top).max(0) as u32;
@@ -388,7 +429,7 @@ impl Workspace {
             .preview
             .device
             .create_command_encoder(&Default::default());
-        view.draw_scene(&mut encoder, &target, view.viewport, |_, _| {});
+        view.draw_scene(&mut encoder, &target, view.viewport);
         view.preview.queue.submit([encoder.finish()]);
         output.present();
         Ok(())
@@ -438,6 +479,7 @@ impl Render for Workspace {
         if replacing && !view.loading.is_project_loading() {
             if view.session.ui.pending_flavour.is_some() {
                 self.overlay = Some(Overlay::Flavour);
+                window.focus(&self.focus, cx);
             } else if view.session.invalid_field.is_none() {
                 self.tab = Tab::Inspector;
                 view.preview.input = CameraInput::default();
@@ -451,16 +493,16 @@ impl Render for Workspace {
         let moving = !preview.input.pressed.is_empty();
         if moving {
             if window.modifiers().shift {
-                preview.input.pressed.insert(KeyCode::ShiftLeft);
+                preview.input.pressed.insert(KeyCode::Shift);
             }
             preview.input.update_camera(
                 &mut preview.camera,
                 preview.last_frame.elapsed().as_secs_f32().min(0.1),
             );
-            preview.input.pressed.remove(&KeyCode::ShiftLeft);
+            preview.input.pressed.remove(&KeyCode::Shift);
             preview.last_frame = Instant::now();
         }
-        if moving || self.look.is_some() || view.probe.is_some() {
+        if moving || self.look.is_some() {
             window.request_animation_frame();
         }
         let width = f32::from(window.viewport_size().width);

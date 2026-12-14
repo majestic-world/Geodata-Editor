@@ -1877,7 +1877,7 @@ mod tests {
         );
         assert_eq!(document.to_bytes().expect("round-trip L2G"), original);
         document.set_nswe([LayerAddress::new(0, 0, 0)], 0, "bloquear");
-        document.save_as(&path).expect("save L2G");
+        document.save_opened().expect("save L2G");
 
         assert_eq!(fs::read(&backup).expect("read L2G backup"), original);
         assert_eq!(
@@ -1906,7 +1906,7 @@ mod tests {
         );
         assert_eq!(document.to_bytes().expect("round-trip Conv DAT"), original);
         document.set_nswe([LayerAddress::new(0, 0, 0)], 0, "bloquear");
-        document.save_as(&path).expect("save Conv DAT");
+        document.save_opened().expect("save Conv DAT");
 
         let saved = fs::read(&path).expect("read saved Conv DAT");
         assert_eq!(fs::read(&backup).expect("read Conv DAT backup"), original);

@@ -476,6 +476,7 @@ pub(super) fn popup(
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .overflow_x_scroll()
                         .line_height(px(23.))
                         .child(body),
                 )
@@ -508,8 +509,24 @@ pub(super) fn popup(
         }
         None => {
             let (at, text) = workspace.tip.as_ref()?;
-            let w = (text.chars().count() as f32 * 7.8 + 26.).clamp(90., width.min(580.));
-            let h = 14. + 20. * (text.chars().count() as f32 * 8. / (w - 20.)).ceil();
+            // Technical paths have no spaces; break them at character boundaries.
+            let limit = ((width - 36.).min(560.) / 7.8).max(1.) as usize;
+            let mut wrapped = String::with_capacity(text.len());
+            let mut columns = 0;
+            let mut longest = 0;
+            for ch in text.chars() {
+                if ch == '\n' || columns == limit {
+                    wrapped.push('\n');
+                    columns = 0;
+                }
+                if ch != '\n' {
+                    wrapped.push(ch);
+                    columns += 1;
+                    longest = longest.max(columns);
+                }
+            }
+            let w = (longest as f32 * 7.8 + 24.).max(90.);
+            let h = 14. + 20. * wrapped.lines().count() as f32;
             (
                 (f32::from(at.x) + 10.).min(width - w - 6.),
                 (f32::from(at.y) + 19.).min(height - h - 5.),
@@ -520,12 +537,16 @@ pub(super) fn popup(
                     .py_1()
                     .text_size(px(12.))
                     .line_height(px(19.))
-                    .child(text.clone()),
+                    .font_family(MONO)
+                    .child(wrapped),
             )
         }
     };
     let bounds = Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h)));
     let body = body
+        .when(workspace.overlay.is_some(), |b| {
+            b.track_focus(&workspace.popup_focus)
+        })
         .absolute()
         .left(px(x))
         .top(px(y))

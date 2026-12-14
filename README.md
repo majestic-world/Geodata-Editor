@@ -5,6 +5,11 @@ Editor nativo para arquivos de geodata Lineage II (`.l2j`, `.l2g` e
 
 ## Distribuição Windows
 
+A interface gráfica usa GPUI no Windows e o viewport 3D usa wgpu. Para compilar,
+instale Rust via rustup (o projeto fixa a versão em `rust-toolchain.toml`),
+Visual Studio Build Tools com C++/MSVC, Windows SDK com `fxc.exe` e Make.
+A biblioteca de leitura e edição de geodata não requer a janela do Windows.
+
 ```powershell
 make build
 ```
@@ -16,6 +21,31 @@ Para executar pelo Cargo, use `cargo run --release`. O alvo Cargo se chama
 `geodata-editor` e gera `target\release\geodata-editor.exe`; o `make build`
 empacota esse binário como `dist\GeodataEditor.exe`, preservando o nome público
 usado pelas releases e pela atualização automática.
+
+## Uso
+
+Sem argumentos, escolha a pasta do cliente, o tipo de mapa (Normal ou Classic)
+e a geodata em **Abrir projeto**. Confira o pacote proposto antes de carregar.
+O editor recupera os últimos caminhos e o tema. Para abrir uma região diretamente:
+
+```powershell
+.\dist\GeodataEditor.exe --input "C:\geodata\22_22.l2j" --client-root "C:\Cliente" --type classic
+```
+
+- **Inspector:** clique no mapa ou preencha Geo X/Y. Selecione a camada antes
+  de ajustar altura ou passabilidade. Setas na bússola indicam passagem aberta;
+  traços indicam bloqueio. Clicar em um preset aplica a máscara à seleção.
+- **Visualização:** ajuste contexto, detalhe e filtros sem alterar o arquivo.
+- **Projeto** (`Ctrl+O`): escolha outra região. Alterar um caminho no formulário
+  não muda o destino da gravação.
+- **Câmera:** `WASD` move, `Q/E` desce/sobe, `Shift` acelera, botão direito
+  gira, os dois botões juntos movem na vertical, roda aproxima e `Home` restaura.
+- **Seleção:** clique aplica o pincel; `Shift` alterna uma célula ou seleciona
+  um retângulo ao arrastar; `Ctrl` com dois extremos segue uma faixa. `Esc` limpa.
+- **Histórico:** `Ctrl+Z` desfaz, `Ctrl+Y` refaz. `Ctrl+S` salva no arquivo
+  aberto e cria um backup `.bak`. O indicador no cabeçalho sinaliza alterações
+  não salvas. A contagem no rodapé compara com a base de restauração original,
+  mesmo depois de salvar. Clique na mensagem para ler o resultado completo.
 
 ## Atualização automática
 
@@ -38,6 +68,9 @@ posterior** (`GPL-3.0-or-later`). O texto integral está em
 Ao distribuir `GeodataEditor.exe`, distribua também o código-fonte
 correspondente sob a mesma licença ou indique, junto do executável, onde ele
 pode ser obtido sem custo.
+
+Inter e JetBrains Mono são incorporadas ao executável. Inclua as licenças
+`*-OFL.txt` copiadas por `make build` ao distribuir o pacote.
 
 ## Desenvolvimento
 

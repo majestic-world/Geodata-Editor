@@ -7,10 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    editor_view,
-    error::{AppError, Result},
-};
+use crate::error::{AppError, Result};
 
 #[derive(Clone, Debug, Default)]
 pub struct EditorOptions {
@@ -233,10 +230,21 @@ pub fn run_cli(arguments: impl IntoIterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     let options = parse(arguments)?;
+    #[cfg(windows)]
     if crate::update::check_and_apply() {
         return Ok(());
     }
-    editor_view::run_editor(options)
+    #[cfg(windows)]
+    {
+        crate::editor_view::run_editor(options)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = options;
+        Err(AppError::InvalidArgument(
+            "A interface gráfica requer Windows.".into(),
+        ))
+    }
 }
 
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<EditorOptions> {

@@ -1,50 +1,35 @@
 # Native editor redesign
 
-The visual reference was generated in Higgsfield from the supplied screenshot,
-using GPT Image 2.5 (job `9382c46c-a6ad-4158-a3c1-cc67983539ad`).
-See [the generated concept](higgsfield-reference.png) and
-[the implemented empty state](editor-empty-dark.jpg).
+The Windows editor uses GPUI for its single application window and wgpu for
+the map. The Phoenix IDE reference informs the centered opening form and the
+resizable inspector; Patch Builder informs the integrated title bar, recessed
+path controls and restrained gold accents. Dots belong to the opening background,
+never to the scene. The workspace has no permanent left column.
 
-The Unreal Engine 5 inspiration is expressed through compact toolbars, graphite
-surfaces, restrained blue selection, square-edged controls and a dominant 3D
-viewport. The implementation remains native Rust/egui/wgpu.
-The dark palette follows the supplied Unreal Engine 5 screenshot: neutral Slate
-surfaces, lighter menus and muted blue selections. The light theme and semantic
-geodata/NSWE colors remain unchanged.
+| Role | Dark | Light |
+| --- | --- | --- |
+| Background | `#282828` | `#EAE9E6` |
+| Panel | `#222222` | `#F9F9F8` |
+| Recess | `#171717` | `#FFFFFF` |
+| Divider | `#383838` | `#D4D3CF` |
+| Accent | `#EBC785` | `#855908` |
+| Primary text | `#E8E8E8` | `#24231F` |
+| Supporting text | `#A3A3A3` | `#615F5A` |
+| Hover | `#333333` | `#E9E8E4` |
+| Persistent selection | `#414141` | `#DCDAD5` |
+| Success | `#78D69B` | `#13683E` |
+| Error | `#F28B82` | `#B52521` |
 
-| Role | Dark theme |
-| --- | --- |
-| Recessed surface / input | `#141414` |
-| Panel | `#1A1A1A` |
-| Toolbar | `#242424` |
-| Inspector section | `#2B2B2B` |
-| Menu / floating window | `#383838` |
-| Inactive button | `#262626` |
-| Divider | `#101010` |
-| Primary text | `#C0C0C0` |
-| Selected background | `#3E5F77` |
-| Active accent | `#0070E0` |
+Inter is used for controls and headings, JetBrains Mono for paths, masks and
+telemetry. Both fonts and the vector icon paths are embedded. NSWE arrows
+indicate open directions and bars indicate blocked ones. Scene colors and
+direction bits do not depend on the UI theme.
 
-Typography uses the bundled egui proportional font at 13 px for controls and
-body text, 11 px for supporting text, and a 12 px monospace face for telemetry.
-No operating-system fonts or additional runtime assets are required.
-
-`src/editor_chrome.rs` owns the theme, 24-unit vector icon paths, vector NSWE
-compasses and empty-state artwork. Icons are drawn directly through the egui
-painter; the generated bitmap is a design reference, not an application skin.
-Toolbar strokes have a 1.5-point minimum to retain coverage at small sizes.
-Curved icons use Bézier paths, and closed contours use joined seams rather than
-overlapping end caps. These paths scale with egui's DPI, including fractional
-desktop scales; no raster icon cache or additional scene multisampling is needed.
-Existing in-world NSWE textures retain their original rendering and bit mapping.
-
-`src/editor_view.rs` connects the menus, toolbar, viewport switches and inspector
-to the existing project and editing actions. Folder and file paths truncate
-inside their fields and expose the full value on hover. The inspector resizes
-and scrolls; viewport controls scroll horizontally when space is constrained.
-Empty-project editing controls are disabled. The light theme remains available.
-Project actions use the regular neutral button style, with hover and keyboard
-focus feedback. Selected-button styling is reserved for persistent toggle states.
+The map occupies the flexible space beside Inspector, Visualização and Projeto.
+Its child surface uses physical pixels, with a cutout for GPUI popups. Camera
+projection and picking use the same dimensions. Losing focus cancels relative
+input. Project choices are drafts until the replacement is ready. Saving targets
+the active document; the saved revision is independent of its restore base.
 
 Project decoding, collision buffers, initial overlays and textured resources are
 prepared in `src/editor_view/loading.rs` on a worker thread. The current scene
@@ -67,12 +52,7 @@ order is cached until the camera/projection changes, preserving opaque-first and
 back-to-front transparent order without rebuilding geometry or allocating per
 frame. Adjacent draws reuse unchanged pipeline/material bindings.
 
-The camera projection and picking share the same viewport rectangle, excluding
-the menus, inspector and status bar. Unit tests cover the coordinate mapping at
-100%, 125% and 200% scale and a surface smaller than its panels.
-
-Validation: `cargo check --offline`, `cargo test --offline` (56 passed), and the
-existing real-L2J integration test (1 passed, saving to a temporary file and
-checking that the source bytes remain unchanged). Manual checks include empty
-state, loading region 17_13, inspector scrolling, vector presets and both themes.
-Picking on the rendered map selected cell 1087,1085 and exposed its two layers.
+Check both themes with short and long paths, an empty session, a loading
+project, an error, a textured map and a multi-floor selection. At each display
+scale, check that resizing, moving and restoring the window preserves picking,
+and that menus and dialogs block input to the underlying map.

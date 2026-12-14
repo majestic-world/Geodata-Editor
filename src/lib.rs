@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod editor;
-mod editor_chrome;
+#[cfg(windows)]
 mod editor_view;
 mod error;
 mod geometry;
 pub mod l2j;
 mod unreal;
+#[cfg(any(windows, test))]
 mod update;

@@ -108,7 +108,7 @@ impl EditorSession {
     pub(super) fn apply(&mut self, action: EditorAction) {
         let bx = self.ui.selected.x / 8;
         let by = self.ui.selected.y / 8;
-        if !matches!(action, EditorAction::None | EditorAction::OpenProject) && (!self.loaded) {
+        if !matches!(action, EditorAction::OpenProject) && (!self.loaded) {
             self.ui.status = "Carregue o cliente e a geodata antes de editar.".into();
             return;
         }
@@ -125,7 +125,7 @@ impl EditorSession {
             return;
         }
         match action {
-            EditorAction::None | EditorAction::OpenProject => return,
+            EditorAction::OpenProject => return,
             EditorAction::Save => self.save_opened_file(),
             EditorAction::Undo => {
                 if self.document.undo() {
@@ -198,8 +198,6 @@ impl EditorSession {
             format!("Altura {requested_height}"),
         ) {
             Ok(result) => {
-                self.ui.height_input = i32::from(result.height);
-                self.ui.height_input_address = Some(self.ui.selected);
                 if result.changed_cells == 0 {
                     self.ui.status = if result.rejected_cells.is_empty() {
                         format!("As células ativas já estão na altura {}.", result.height)
@@ -256,7 +254,6 @@ impl EditorSession {
         self.ui.selection_hidden = false;
         self.ui.rectangle_start = None;
         self.ui.line_start = None;
-        self.ui.height_input_address = None;
         self.ui.status = format!(
             "Área {} × {} ({}) selecionada: {} células.",
             self.ui.brush_width,
@@ -279,7 +276,6 @@ impl EditorSession {
             return 0;
         }
         self.ui.selected = selection[0];
-        self.ui.height_input_address = None;
         self.ui.selection = selection;
         self.ui.selection_hidden = false;
         self.ui.rectangle_start = None;
@@ -290,18 +286,6 @@ impl EditorSession {
         );
         self.overlay_dirty = true;
         self.ui.selection.len()
-    }
-
-    pub(super) fn sync_height_input(&mut self) {
-        if self.ui.height_input_address == Some(self.ui.selected) {
-            return;
-        }
-        if let Some(layer) = self.document.cell(self.ui.selected) {
-            self.ui.height_input = i32::from(layer.height);
-            self.ui.height_input_address = Some(self.ui.selected);
-        } else {
-            self.ui.height_input_address = None;
-        }
     }
 
     pub(super) fn begin_picker(&mut self, kind: ProjectPicker) -> bool {
@@ -393,7 +377,6 @@ impl EditorSession {
 
     fn after_edit(&mut self, status: &str) {
         self.ui.status = status.into();
-        self.ui.height_input_address = None;
         self.overlay_dirty = true;
     }
 

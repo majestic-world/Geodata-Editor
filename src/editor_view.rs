@@ -4,142 +4,36 @@ use std::{
     borrow::Cow,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
-    future::Future,
     ops::Range,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::{Arc, LazyLock},
-    task::{Context, Poll, Waker},
     time::Instant,
-};
-
-use bytemuck::{Pod, Zeroable};
-use rfd::{AsyncFileDialog, FileHandle};
-use wgpu::util::DeviceExt;
-use winit::{
-    dpi::{PhysicalPosition, PhysicalSize},
-    event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowBuilder},
 };
 
 use crate::{
     editor::{self, EditorMemory, EditorOptions, EditorTheme, MapType},
-    editor_chrome::{self as chrome, Icon},
     error::{AppError, Result},
     geometry::{Box3, Triangle, Vec3},
     l2j::{self, Direction, Document, EditableBlockType, Layer, LayerAddress, NULL_HEIGHT},
     unreal::{PackageLoader, SourceMap, VisualBatch, VisualBlend, VisualMaterialState},
 };
+use bytemuck::{Pod, Zeroable};
+use dpi::PhysicalSize;
+use wgpu::util::DeviceExt;
 
-mod frame_probe;
 mod loading;
 mod overlays;
 mod session;
 use session::{EditorSession, Number};
 
-#[cfg(all(windows, feature = "gpui-viewport"))]
 mod gpui_viewport;
 
-/// Opens the standalone editor over the map's collision context.
 pub fn run_editor(options: EditorOptions) -> Result<()> {
-    #[cfg(all(windows, feature = "gpui-viewport"))]
-    {
-        gpui_viewport::run(options)
-    }
-    #[cfg(not(all(windows, feature = "gpui-viewport")))]
-    {
-        run_legacy(options)
-    }
-}
-
-fn run_legacy(options: EditorOptions) -> Result<()> {
-    let memory = editor::load_memory();
-    let open_requested = options.input.is_some();
-    let source_map = welcome_source_map(&options);
-    let document = Document::blank();
-    let event_loop = EventLoop::new()
-        .map_err(|error| AppError::InvalidData(format!("can't start editor window: {error}")))?;
-    let mut editor = pollster::block_on(EditorView::new(
-        &event_loop,
-        source_map,
-        document,
-        false,
-        0,
-        options,
-        memory,
-    ))?;
-    if open_requested {
-        editor.open_project();
-    }
-    event_loop
-        .run(move |event, target| {
-            target.set_control_flow(ControlFlow::Poll);
-            match event {
-                Event::WindowEvent { window_id, event } if window_id == editor.host.window.id() => {
-                    let egui_response = editor
-                        .host
-                        .egui_state
-                        .on_window_event(editor.host.window.as_ref(), &event);
-                    if egui_response.repaint {
-                        editor.host.window.request_redraw();
-                    }
-                    match event {
-                        WindowEvent::CloseRequested => target.exit(),
-                        WindowEvent::Resized(size) => editor.preview.resize(size),
-                        WindowEvent::ScaleFactorChanged { .. } => {
-                            editor.preview.resize(editor.host.window.inner_size())
-                        }
-                        WindowEvent::RedrawRequested => {
-                            editor.preview.update();
-                            match editor.render() {
-                                Ok(()) => {}
-                                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                                    editor.preview.resize(editor.preview.size)
-                                }
-                                Err(wgpu::SurfaceError::OutOfMemory) => target.exit(),
-                                Err(wgpu::SurfaceError::Timeout) => {}
-                            }
-                        }
-                        event @ WindowEvent::MouseInput {
-                            button: MouseButton::Right,
-                            ..
-                        } => editor.input(event, false),
-                        event @ WindowEvent::MouseInput {
-                            button: MouseButton::Left,
-                            ..
-                        } => editor.input(event, !egui_response.consumed),
-                        event if escape_pressed(&event) => editor.input(event, false),
-                        event if !egui_response.consumed => editor.input(event, true),
-                        _ => {}
-                    }
-                }
-                Event::DeviceEvent { event, .. } => editor.preview.device_input(&event),
-                Event::AboutToWait => editor.host.window.request_redraw(),
-                _ => {}
-            }
-        })
-        .map_err(|error| AppError::InvalidData(format!("editor event loop failed: {error}")))
-}
-
-fn escape_pressed(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::KeyboardInput { event, .. }
-            if event.state == ElementState::Pressed
-                && !event.repeat
-                && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape))
-    )
+    gpui_viewport::run(options)
 }
 
 /// A confirmation the editor is waiting on: the selected client flavour has
 /// no package for the region, but the other one does.
-///
-/// The prompt is drawn by egui rather than by a native dialog on purpose. A
-/// blocking `MessageBox` invoked from inside winit's event-loop callback is
-/// created with the right owner and geometry but never becomes visible on
-/// Windows, so the app just freezes with no prompt in sight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingFlavour {
     /// Package the user's current selection asked for, and which is absent.
@@ -265,72 +159,12 @@ struct Preview {
     ui: PreviewUi,
 }
 
-struct LegacyHost {
-    last_cursor: Option<PhysicalPosition<f64>>,
-    window: Arc<Window>,
-    egui_context: egui::Context,
-    egui_state: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
-}
-
-impl LegacyHost {
-    async fn new(
-        event_loop: &EventLoop<()>,
-        source_map: SourceMap,
-        theme: EditorTheme,
-    ) -> Result<(Self, Preview)> {
-        let window = Arc::new(
-            WindowBuilder::new()
-                .with_title(WINDOW_TITLE)
-                .with_inner_size(PhysicalSize::new(1440, 1000))
-                .with_visible(false)
-                .build(event_loop)
-                .map_err(|error| {
-                    AppError::InvalidData(format!("can't create editor window: {error}"))
-                })?,
-        );
-        let size = window.inner_size();
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(Arc::clone(&window))
-            .map_err(|error| AppError::InvalidData(format!("can't create GPU surface: {error}")))?;
-        let preview =
-            Preview::new(instance, surface, size, source_map, Some((&window, theme))).await?;
-        let egui_context = egui::Context::default();
-        apply_editor_theme(&egui_context, theme);
-        let egui_state = egui_winit::State::new(
-            egui_context.clone(),
-            egui::ViewportId::ROOT,
-            window.as_ref(),
-            Some(window.scale_factor() as f32),
-            None,
-        );
-        let egui_renderer = egui_wgpu::Renderer::new(
-            &preview.device,
-            preview.config.format,
-            Some(DEPTH_FORMAT),
-            MSAA_SAMPLE_COUNT,
-        );
-        Ok((
-            Self {
-                last_cursor: None,
-                window,
-                egui_context,
-                egui_state,
-                egui_renderer,
-            },
-            preview,
-        ))
-    }
-}
-
 impl Preview {
     async fn new(
         instance: wgpu::Instance,
         surface: wgpu::Surface<'static>,
         size: PhysicalSize<u32>,
         source_map: SourceMap,
-        splash: Option<(&Window, EditorTheme)>,
     ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -382,11 +216,6 @@ impl Preview {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-        if let Some((window, theme)) = splash {
-            window.set_visible(true);
-            let _ = present_loading_screen(window, &surface, &device, &queue, &config, theme);
-        }
-
         let origin = map_origin(source_map.bounds);
         let camera = Camera::for_bounds(source_map.bounds);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -465,36 +294,6 @@ impl Preview {
         self.msaa_view = create_msaa_view(&self.device, &self.config);
     }
 
-    fn camera_input(&mut self, window: &Window, event: &WindowEvent) {
-        if let WindowEvent::KeyboardInput { event, .. } = event {
-            if event.state == ElementState::Pressed
-                && !event.repeat
-                && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyM))
-            {
-                self.ui.wireframe = !self.ui.wireframe;
-            }
-        }
-        self.input
-            .handle(event, &mut self.camera, self.source_map.bounds, window);
-    }
-
-    fn device_input(&mut self, event: &DeviceEvent) {
-        self.input.handle_device(event, &mut self.camera);
-    }
-
-    fn update(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
-        self.input.update_camera(&mut self.camera, elapsed);
-        let uniform = CameraUniform::new(
-            self.camera.matrix(self.config.width, self.config.height),
-            self.camera.position,
-        );
-        self.queue
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
-    }
-
     fn draw_collision_meshes<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, lines: bool) {
         let pipeline = if lines {
             &self.line_pipeline
@@ -514,114 +313,14 @@ impl Preview {
     }
 }
 
-fn present_loading_screen(
-    window: &Window,
-    surface: &wgpu::Surface<'_>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    config: &wgpu::SurfaceConfiguration,
-    theme: EditorTheme,
-) -> std::result::Result<(), wgpu::SurfaceError> {
-    let output = surface.get_current_texture()?;
-    let view = output
-        .texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let pixels_per_point = window.scale_factor() as f32;
-    let screen_size = egui::vec2(
-        config.width as f32 / pixels_per_point,
-        config.height as f32 / pixels_per_point,
-    );
-    let context = egui::Context::default();
-    let mut raw_input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size)),
-        ..Default::default()
-    };
-    if let Some(viewport) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
-        viewport.native_pixels_per_point = Some(pixels_per_point);
-        viewport.inner_rect = raw_input.screen_rect;
-    }
-    let full_output = context.run(raw_input, |context| {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme_extreme_bg(theme)))
-            .show(context, |ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                    ui.add_space(((ui.available_height() - 110.0) * 0.5).max(0.0));
-                    ui.label(
-                        egui::RichText::new("GEODATA EDITOR")
-                            .size(28.0)
-                            .strong()
-                            .color(theme_accent(theme)),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("Carregando editor...")
-                            .size(15.0)
-                            .color(theme_muted_color(theme)),
-                    );
-                    ui.add_space(18.0);
-                    let (bar, _) =
-                        ui.allocate_exact_size(egui::vec2(240.0, 3.0), egui::Sense::hover());
-                    ui.painter().rect_filled(bar, 0.0, theme_accent(theme));
-                });
-            });
-    });
-    let paint_jobs = context.tessellate(full_output.shapes, full_output.pixels_per_point);
-    let screen = egui_wgpu::ScreenDescriptor {
-        size_in_pixels: [config.width, config.height],
-        pixels_per_point,
-    };
-    let mut renderer = egui_wgpu::Renderer::new(device, config.format, None, 1);
-    for (id, delta) in &full_output.textures_delta.set {
-        renderer.update_texture(device, queue, *id, delta);
-    }
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("editor-loading-frame"),
-    });
-    let user_commands = renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen);
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("editor-loading-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0044,
-                        g: 0.0065,
-                        b: 0.0091,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        renderer.render(&mut pass, &paint_jobs, &screen);
-    }
-    queue.submit(
-        user_commands
-            .into_iter()
-            .chain(std::iter::once(encoder.finish())),
-    );
-    output.present();
-    for id in &full_output.textures_delta.free {
-        renderer.free_texture(id);
-    }
-    Ok(())
-}
-
-struct EditorView<H = LegacyHost> {
+struct EditorView {
     preview: Preview,
-    probe: Option<frame_probe::FrameProbe>,
-    host: H,
+    host: gpui_viewport::native::Child,
     session: EditorSession,
     package_count: usize,
     viewport: Viewport,
     overlays: overlays::OverlayMeshes,
     loading: loading::LoadingState,
-    pending_picker: Option<PendingPicker>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Cached GPU form of the textured visualization, built lazily the
     /// first time `ui.textured_view` is enabled for the current project.
@@ -683,8 +382,6 @@ struct EditorUi {
     /// selected region, drawn as an in-app prompt.
     pending_flavour: Option<PendingFlavour>,
     open_context_radius: usize,
-    height_input: i32,
-    height_input_address: Option<LayerAddress>,
     keyboard_height_adjust: bool,
     status: String,
 }
@@ -710,7 +407,6 @@ impl EditorUi {
 
 #[derive(Clone, Copy)]
 enum EditorAction {
-    None,
     OpenProject,
     Save,
     ApplyPreset(u8),
@@ -725,11 +421,6 @@ enum EditorAction {
 enum ProjectPicker {
     Client,
     Geodata,
-}
-
-struct PendingPicker {
-    kind: ProjectPicker,
-    result: Pin<Box<dyn Future<Output = Option<FileHandle>> + Send>>,
 }
 
 #[derive(Clone, Copy)]
@@ -883,35 +574,9 @@ fn nswe_icon_bytes(mask: u8) -> &'static [u8] {
 }
 
 impl EditorView {
-    async fn new(
-        event_loop: &EventLoop<()>,
-        source_map: SourceMap,
-        document: Document,
-        loaded: bool,
-        package_count: usize,
-        options: EditorOptions,
-        memory: EditorMemory,
-    ) -> Result<Self> {
-        let (host, preview) = LegacyHost::new(event_loop, source_map, memory.theme).await?;
-        Ok(Self::with_host(
-            host,
-            preview,
-            document,
-            loaded,
-            package_count,
-            options,
-            memory,
-        ))
-    }
-}
-
-impl<H> EditorView<H> {
     fn with_host(
-        host: H,
+        host: gpui_viewport::native::Child,
         preview: Preview,
-        document: Document,
-        loaded: bool,
-        package_count: usize,
         options: EditorOptions,
         memory: EditorMemory,
     ) -> Self {
@@ -936,242 +601,32 @@ impl<H> EditorView<H> {
             open_context_radius: 16,
             ..Default::default()
         };
-        if loaded {
-            ui.status = "Projeto carregado com o contexto de colisão do cliente.".into();
-        } else {
-            ui.status = "Informe o cliente e a geodata para carregar o projeto.".into();
-        }
+        ui.status = "Informe o cliente e a geodata para carregar o projeto.".into();
         let overlays = overlays::OverlayMeshes::new(&preview.device);
-        let mut view = Self {
+        Self {
             preview,
             host,
-            probe: frame_probe::FrameProbe::requested(),
-            session: EditorSession::new(document, loaded, ui),
-            package_count,
+            session: EditorSession::new(Document::blank(), false, ui),
+            package_count: 0,
             viewport: Viewport::default(),
             overlays,
             loading: loading::LoadingState::default(),
-            pending_picker: None,
             wake: None,
             textured_scene: None,
-        };
-        if view.session.loaded {
-            view.refresh_editor_meshes();
-            let _ = view.persist_memory();
         }
-        view
     }
 }
 
 impl EditorView {
-    fn input(&mut self, event: WindowEvent, canvas_input: bool) {
-        if let WindowEvent::CursorMoved { position, .. } = &event {
-            self.host.last_cursor = Some(*position);
-        }
-        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
-            if key.state == ElementState::Pressed {
-                if let PhysicalKey::Code(code) = key.physical_key {
-                    if canvas_input
-                        && self.session.ui.keyboard_height_adjust
-                        && self.session.loaded
-                        && !self.loading.is_project_loading()
-                    {
-                        let delta = match code {
-                            KeyCode::ArrowUp => Some(i32::from(l2j::HEIGHT_STEP)),
-                            KeyCode::ArrowDown => Some(-i32::from(l2j::HEIGHT_STEP)),
-                            _ => None,
-                        };
-                        if let Some(delta) = delta {
-                            self.session.sync_height_input();
-                            self.apply(EditorAction::SetHeight(
-                                self.session.ui.height_input.saturating_add(delta),
-                            ));
-                        }
-                    }
-                    if code == KeyCode::Escape && !key.repeat {
-                        self.session.clear_active_selection();
-                    }
-                    if !key.repeat {
-                        let ctrl = self.preview.input.pressed.contains(&KeyCode::ControlLeft)
-                            || self.preview.input.pressed.contains(&KeyCode::ControlRight);
-                        let shift = self.preview.input.pressed.contains(&KeyCode::ShiftLeft)
-                            || self.preview.input.pressed.contains(&KeyCode::ShiftRight);
-                        match (ctrl, shift, code) {
-                            (true, false, KeyCode::KeyZ) => self.apply(EditorAction::Undo),
-                            (true, false, KeyCode::KeyY) => self.apply(EditorAction::Redo),
-                            (true, false, KeyCode::KeyO) => self.apply(EditorAction::OpenProject),
-                            (true, _, KeyCode::KeyS) => self.apply(EditorAction::Save),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        if matches!(
-            &event,
-            WindowEvent::MouseInput {
-                button: MouseButton::Right,
-                state: ElementState::Pressed,
-                ..
-            }
-        ) && self.preview.input.left_pressed
-        {
-            self.session.ui.pending_plain_selection = false;
-            self.session.ui.rectangle_start = None;
-        }
-        if !canvas_input
-            && matches!(
-                &event,
-                WindowEvent::MouseInput {
-                    button: MouseButton::Left,
-                    state: ElementState::Released,
-                    ..
-                }
-            )
-        {
-            self.session.ui.pending_plain_selection = false;
-            self.session.ui.rectangle_start = None;
-        }
-        if canvas_input
-            && self.session.loaded
-            && !self.loading.is_project_loading()
-            && !self.preview.input.uses_left_for_vertical_navigation()
-        {
-            if let WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state,
-                ..
-            } = &event
-            {
-                let shift = self.preview.input.pressed.contains(&KeyCode::ShiftLeft)
-                    || self.preview.input.pressed.contains(&KeyCode::ShiftRight);
-                let ctrl = self.preview.input.pressed.contains(&KeyCode::ControlLeft)
-                    || self.preview.input.pressed.contains(&KeyCode::ControlRight);
-                match state {
-                    ElementState::Pressed if ctrl => {
-                        self.session.ui.pending_plain_selection = false;
-                        if let Some(cell) = self.pick() {
-                            self.session.select_line_endpoint(cell);
-                        } else {
-                            self.session.ui.status =
-                                "Nenhuma célula L2J foi atingida para a linha.".into();
-                        }
-                    }
-                    ElementState::Pressed if shift => {
-                        self.session.ui.pending_plain_selection = false;
-                        self.session.ui.line_start = None;
-                        self.session.ui.rectangle_start = self.pick();
-                    }
-                    ElementState::Pressed => {
-                        // Resolve a normal click on release. If the right
-                        // button joins first, the pending selection is
-                        // cancelled and the same drag becomes vertical camera
-                        // navigation without changing the edited cell.
-                        self.session.ui.pending_plain_selection = true;
-                    }
-                    ElementState::Released => {
-                        let pending_plain_selection =
-                            std::mem::take(&mut self.session.ui.pending_plain_selection);
-                        if let (Some(start), Some(end)) =
-                            (self.session.ui.rectangle_start.take(), self.pick())
-                        {
-                            if start == end {
-                                self.session.toggle_selection(end);
-                            } else {
-                                self.session.select_rectangle(start, end);
-                            }
-                        } else if pending_plain_selection {
-                            if let Some(cell) = self.pick() {
-                                self.session.select_brush_area(cell);
-                            } else {
-                                self.session.ui.status = "Nenhuma célula L2J foi atingida. Aponte a câmera para a superfície e tente novamente.".into();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.preview.camera_input(&self.host.window, &event);
-    }
-
-    fn render(&mut self) -> std::result::Result<(), wgpu::SurfaceError> {
-        self.poll_loading();
-        self.poll_project_picker();
-        let output = self.preview.surface.get_current_texture()?;
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let raw_input = self
-            .host
-            .egui_state
-            .take_egui_input(self.host.window.as_ref());
-        let context = self.host.egui_context.clone();
-        let full_output = context.run(raw_input, |context| self.draw_ui(context));
-        if self.session.loaded && self.overlays.needs_icons(&self.session.ui) {
-            self.refresh_editor_meshes();
-        }
-        let viewport = viewport_pixels(
-            self.viewport,
-            self.host.window.scale_factor() as f32,
-            [self.preview.config.width, self.preview.config.height],
-        );
-        self.host
-            .egui_state
-            .handle_platform_output(self.host.window.as_ref(), full_output.platform_output);
-        for (id, delta) in &full_output.textures_delta.set {
-            self.host.egui_renderer.update_texture(
-                &self.preview.device,
-                &self.preview.queue,
-                *id,
-                delta,
-            );
-        }
-        let paint_jobs = context.tessellate(full_output.shapes, full_output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.preview.config.width, self.preview.config.height],
-            pixels_per_point: self.host.window.scale_factor() as f32,
-        };
-        let mut encoder =
-            self.preview
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("editor-frame"),
-                });
-        let user_commands = self.host.egui_renderer.update_buffers(
-            &self.preview.device,
-            &self.preview.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen,
-        );
-        self.draw_scene(&mut encoder, &view, viewport, |host, pass| {
-            host.egui_renderer.render(pass, &paint_jobs, &screen);
-        });
-        self.preview.queue.submit(
-            user_commands
-                .into_iter()
-                .chain(std::iter::once(encoder.finish())),
-        );
-        output.present();
-        for id in &full_output.textures_delta.free {
-            self.host.egui_renderer.free_texture(id);
-        }
-        Ok(())
-    }
-}
-
-impl<H> EditorView<H> {
     fn draw_scene<'a>(
         &'a mut self,
         encoder: &'a mut wgpu::CommandEncoder,
         view: &'a wgpu::TextureView,
         viewport: Viewport,
-        paint_ui: impl FnOnce(&'a H, &mut wgpu::RenderPass<'a>),
     ) {
         if self.session.overlay_dirty || self.overlays.needs_icons(&self.session.ui) {
             self.refresh_editor_meshes();
         }
-        self.sweep(viewport);
         let uniform = CameraUniform::new(
             self.preview
                 .camera
@@ -1260,949 +715,11 @@ impl<H> EditorView<H> {
                     );
                 }
             }
-            pass.set_viewport(
-                0.0,
-                0.0,
-                self.preview.config.width as f32,
-                self.preview.config.height as f32,
-                0.0,
-                1.0,
-            );
-            paint_ui(&self.host, &mut pass);
         }
     }
 }
 
 impl EditorView {
-    fn draw_ui(&mut self, context: &egui::Context) {
-        let mut action = EditorAction::None;
-        let mut visual_changed = false;
-        egui::TopBottomPanel::top("editor_menubar")
-            .exact_height(30.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(theme_extreme_bg(self.session.ui.theme))
-                    .inner_margin(egui::Margin::symmetric(12.0, 2.0)),
-            )
-            .show(context, |ui| self.draw_editor_menu(ui, &mut action));
-        egui::TopBottomPanel::top("editor_toolbar")
-            .exact_height(46.0)
-            .frame(
-                egui::Frame::side_top_panel(&context.style())
-                    .fill(chrome::toolbar_background(self.session.ui.theme)),
-            )
-            .show(context, |ui| self.draw_editor_toolbar(ui, &mut action));
-        egui::TopBottomPanel::bottom("editor_status")
-            .exact_height(56.0)
-            .show(context, |ui| self.draw_editor_status(ui));
-        egui::SidePanel::right("editor_inspector")
-            .default_width(352.0)
-            .min_width(320.0)
-            .max_width(480.0)
-            .resizable(true)
-            .frame(
-                egui::Frame::side_top_panel(&context.style())
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
-            )
-            .show(context, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                    chrome::paint_icon(
-                        ui.painter(),
-                        rect,
-                        Icon::Layers,
-                        theme_accent(self.session.ui.theme),
-                    );
-                    ui.label(egui::RichText::new("Detalhes").strong());
-                });
-                let line = ui.available_rect_before_wrap();
-                ui.painter().line_segment(
-                    [line.left_top(), line.left_top() + egui::vec2(88.0, 0.0)],
-                    egui::Stroke::new(2.0_f32, theme_accent(self.session.ui.theme)),
-                );
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.draw_editor_inspector(ui, &mut action, &mut visual_changed)
-                    });
-            });
-        egui::TopBottomPanel::top("editor_viewport_toolbar")
-            .exact_height(36.0)
-            .frame(
-                egui::Frame::side_top_panel(&context.style())
-                    .fill(chrome::toolbar_background(self.session.ui.theme)),
-            )
-            .show(context, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_source("viewport_controls")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                            chrome::paint_icon(
-                                ui.painter(),
-                                rect,
-                                Icon::Cube,
-                                ui.visuals().text_color(),
-                            );
-                            ui.label("Perspectiva");
-                            ui.separator();
-                            chrome::toggle(
-                                ui,
-                                Icon::Cube,
-                                "Wireframe",
-                                &mut self.preview.ui.wireframe,
-                            )
-                            .on_hover_text("Exibir as arestas da geometria");
-                            chrome::toggle(ui, Icon::Eye, "Culling", &mut self.preview.ui.culling)
-                                .on_hover_text("Ocultar faces voltadas para trás");
-                            chrome::toggle(
-                                ui,
-                                Icon::Compass,
-                                "NSWE",
-                                &mut self.session.ui.show_nswe_icons,
-                            )
-                            .on_hover_text("Exibir direções de passagem nas células");
-                            if chrome::toggle(
-                                ui,
-                                Icon::Grid,
-                                "Textura",
-                                &mut self.session.ui.textured_view,
-                            )
-                            .changed()
-                                && self.session.ui.textured_view
-                                && self.textured_scene.is_none()
-                            {
-                                self.enable_textured_view();
-                            }
-                        });
-                    });
-            });
-        let rect = context.available_rect();
-        self.viewport = Viewport {
-            x: rect.left(),
-            y: rect.top(),
-            w: rect.width(),
-            h: rect.height(),
-        };
-        if !self.session.loaded {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show(context, |ui| {
-                    if chrome::empty_viewport(ui, self.session.ui.theme) {
-                        action = EditorAction::OpenProject;
-                    }
-                });
-        }
-        self.draw_flavour_prompt(context, &mut action);
-        self.apply(action);
-        if visual_changed && self.session.loaded {
-            self.refresh_editor_meshes();
-        }
-    }
-
-    fn draw_editor_menu(&mut self, ui: &mut egui::Ui, action: &mut EditorAction) {
-        egui::menu::bar(ui, |ui| {
-            ui.label(
-                egui::RichText::new("GE")
-                    .strong()
-                    .color(theme_accent(self.session.ui.theme)),
-            );
-            ui.separator();
-            ui.menu_button("Projeto", |ui| {
-                if ui.button("Abrir projeto     Ctrl+O").clicked() {
-                    *action = EditorAction::OpenProject;
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        self.session.loaded,
-                        egui::Button::new("Salvar               Ctrl+S"),
-                    )
-                    .clicked()
-                {
-                    *action = EditorAction::Save;
-                    ui.close_menu();
-                }
-            });
-            ui.menu_button("Edição", |ui| {
-                if ui
-                    .add_enabled(
-                        self.session.loaded,
-                        egui::Button::new("Desfazer     Ctrl+Z"),
-                    )
-                    .clicked()
-                {
-                    *action = EditorAction::Undo;
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        self.session.loaded,
-                        egui::Button::new("Refazer       Ctrl+Y"),
-                    )
-                    .clicked()
-                {
-                    *action = EditorAction::Redo;
-                    ui.close_menu();
-                }
-            });
-            ui.menu_button("Visualização", |ui| {
-                ui.checkbox(&mut self.preview.ui.wireframe, "Wireframe");
-                ui.checkbox(&mut self.preview.ui.culling, "Culling");
-                ui.checkbox(&mut self.session.ui.show_nswe_icons, "Direções NSWE");
-                if ui
-                    .checkbox(&mut self.session.ui.textured_view, "Texturas do cliente")
-                    .changed()
-                    && self.session.ui.textured_view
-                    && self.textured_scene.is_none()
-                {
-                    self.enable_textured_view();
-                }
-            });
-            ui.menu_button("Ajuda", |ui| {
-                ui.set_max_width(340.0);
-                ui.label(egui::RichText::new("Navegação no mapa").strong());
-                ui.label("W A S D · mover / Q E · descer e subir");
-                ui.label("Botão direito + arrastar · olhar");
-                ui.label("Roda do mouse · aproximar / Shift · acelerar");
-                ui.label("Home · restaurar câmera");
-                ui.separator();
-                ui.label("Clique · selecionar / Shift · adicionar");
-                ui.label("Ctrl · seguir faixa / Esc · limpar seleção");
-                ui.separator();
-                ui.small(concat!(
-                    "Geodata Editor by Mk · v",
-                    env!("CARGO_PKG_VERSION")
-                ));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new("GEODATA EDITOR  /  LINEAGE II")
-                        .small()
-                        .weak(),
-                );
-            });
-        });
-    }
-
-    /// In-app confirmation for the missing map flavour.
-    ///
-    /// Drawn with egui instead of a native message box: a blocking
-    /// `MessageBox` called from inside winit's event-loop callback never
-    /// becomes visible on Windows, which freezes the editor behind a prompt
-    /// nobody can see.
-    fn draw_flavour_prompt(&mut self, context: &egui::Context, action: &mut EditorAction) {
-        let Some(pending) = self.session.ui.pending_flavour.clone() else {
-            return;
-        };
-        egui::Window::new("Mapa não encontrado")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(context, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(pending.question());
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(format!("Usar {}", pending.available))
-                        .on_hover_text("Troca o tipo de mapa e carrega o projeto.")
-                        .clicked()
-                    {
-                        self.session.ui.map_type = pending.available_type;
-                        self.session.ui.pending_flavour = None;
-                        *action = EditorAction::OpenProject;
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        self.session.ui.pending_flavour = None;
-                        self.session.ui.status = format!(
-                            "O mapa {} não existe no cliente informado.",
-                            pending.missing
-                        );
-                    }
-                });
-            });
-    }
-
-    fn draw_editor_toolbar(&mut self, ui: &mut egui::Ui, action: &mut EditorAction) {
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            if chrome::icon_button(ui, Icon::Folder, "Abrir projeto", false)
-                .on_hover_text("Abrir projeto · Ctrl+O")
-                .clicked()
-            {
-                *action = EditorAction::OpenProject;
-            }
-            ui.add_enabled_ui(
-                self.session.loaded && !self.loading.is_project_loading(),
-                |ui| {
-                    if chrome::icon_button(ui, Icon::Save, "Salvar", false)
-                        .on_hover_text("Salvar geodata · Ctrl+S")
-                        .clicked()
-                    {
-                        *action = EditorAction::Save;
-                    }
-                },
-            );
-            ui.separator();
-            ui.add_enabled_ui(
-                self.session.loaded && !self.loading.is_project_loading(),
-                |ui| {
-                    if chrome::icon_button(ui, Icon::Undo, "", false)
-                        .on_hover_text("Desfazer · Ctrl+Z")
-                        .clicked()
-                    {
-                        *action = EditorAction::Undo;
-                    }
-                    if chrome::icon_button(ui, Icon::Redo, "", false)
-                        .on_hover_text("Refazer · Ctrl+Y")
-                        .clicked()
-                    {
-                        *action = EditorAction::Redo;
-                    }
-                },
-            );
-            ui.separator();
-            if self.loading.is_busy() {
-                ui.spinner();
-                ui.label("Carregando...");
-            }
-            let name = if self.session.loaded {
-                self.preview.source_map.name.as_str()
-            } else {
-                "Nenhum projeto aberto"
-            };
-            ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate(true));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(!self.loading.is_busy(), |ui| {
-                    if chrome::icon_button(
-                        ui,
-                        Icon::Sun,
-                        self.session.ui.theme.toggled().label(),
-                        false,
-                    )
-                    .on_hover_text("Alternar tema do editor")
-                    .clicked()
-                    {
-                        self.session.ui.theme = self.session.ui.theme.toggled();
-                        apply_editor_theme(ui.ctx(), self.session.ui.theme);
-                        if let Err(error) = self.persist_memory() {
-                            self.session
-                                .ui
-                                .status
-                                .push_str(&format!(" Aviso: memória não salva: {error}"));
-                        }
-                    }
-                });
-            });
-        });
-    }
-
-    fn draw_editor_inspector(
-        &mut self,
-        ui: &mut egui::Ui,
-        action: &mut EditorAction,
-        visual_changed: &mut bool,
-    ) {
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(if self.session.loaded {
-                "Projeto aberto"
-            } else {
-                "Aguardando projeto"
-            })
-            .small()
-            .color(if self.session.loaded {
-                theme_success_color(self.session.ui.theme)
-            } else {
-                theme_muted_color(self.session.ui.theme)
-            }),
-        );
-        ui.separator();
-
-        ui.add_enabled_ui(
-            !self.loading.is_busy()
-                && self.session.ui.pending_flavour.is_none()
-                && self.pending_picker.is_none(),
-            |ui| {
-                inspector_section(ui, "Projeto", !self.session.loaded, |ui| {
-                    self.draw_project_section(ui, action)
-                });
-            },
-        );
-        ui.add_enabled_ui(
-            self.session.loaded && !self.loading.is_project_loading(),
-            |ui| {
-                inspector_section(ui, "Seleção", true, |ui| {
-                    self.draw_selection_section(ui, visual_changed)
-                });
-                inspector_section(ui, "Passabilidade", true, |ui| {
-                    self.draw_passability_section(ui, action, visual_changed)
-                });
-                inspector_section(ui, "Bloco", false, |ui| self.draw_block_section(ui, action));
-                inspector_section(ui, "Visualização", false, |ui| {
-                    self.draw_visualization_section(ui, visual_changed)
-                });
-            },
-        );
-    }
-
-    fn draw_project_section(&mut self, ui: &mut egui::Ui, action: &mut EditorAction) {
-        ui.horizontal(|ui| {
-            ui.label("Cliente");
-            if chrome::icon_button(ui, Icon::Folder, "Escolher pasta...", false).clicked() {
-                self.start_project_picker(ProjectPicker::Client);
-            }
-        });
-        selected_path_label(
-            ui,
-            &self.session.ui.client_root,
-            "Nenhuma pasta de cliente selecionada.",
-        );
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Tipo");
-            egui::ComboBox::from_id_source("editor_map_type")
-                .selected_text(self.session.ui.map_type.label())
-                .show_ui(ui, |ui| {
-                    for map_type in MapType::ALL {
-                        ui.selectable_value(
-                            &mut self.session.ui.map_type,
-                            map_type,
-                            map_type.label(),
-                        );
-                    }
-                });
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Geodata");
-            if chrome::icon_button(ui, Icon::Folder, "Escolher geodata...", false).clicked() {
-                self.start_project_picker(ProjectPicker::Geodata);
-            }
-        });
-        selected_path_label(
-            ui,
-            &self.session.ui.open_path,
-            "Nenhuma geodata selecionada.",
-        );
-        ui.add_space(4.0);
-        match self.session.map_package() {
-            Some(package) => {
-                ui.small(format!("Mapa do cliente: Maps/{package}.unr"));
-            }
-            None => {
-                ui.small(egui::RichText::new("O mapa do cliente vem do nome da geodata.").weak());
-            }
-        }
-        ui.add_space(6.0);
-        if chrome::icon_button(ui, Icon::Layers, "Carregar projeto", false).clicked() {
-            *action = EditorAction::OpenProject;
-        }
-        ui.label(
-            egui::RichText::new(
-                "Salvar substitui a geodata aberta após criar uma cópia .<ext>.bak.",
-            )
-            .size(egui::TextStyle::Small.resolve(ui.style()).size + 2.0),
-        );
-    }
-
-    fn start_project_picker(&mut self, kind: ProjectPicker) {
-        let dialog = AsyncFileDialog::new().set_parent(self.host.window.as_ref());
-        let (dialog, current) = match kind {
-            ProjectPicker::Client => (
-                dialog.set_title("Selecionar cliente Lineage II"),
-                &self.session.ui.client_root,
-            ),
-            ProjectPicker::Geodata => (
-                dialog
-                    .set_title("Selecionar geodata")
-                    .add_filter("Geodata (.l2j, .l2g, _conv.dat)", &["l2j", "l2g", "dat"]),
-                &self.session.ui.open_path,
-            ),
-        };
-        let dialog = match dialog_directory(current) {
-            Some(directory) => dialog.set_directory(directory),
-            None => dialog,
-        };
-        // A synchronous native dialog can reenter winit's Windows redraw callback.
-        self.pending_picker = Some(PendingPicker {
-            kind,
-            result: match kind {
-                ProjectPicker::Client => Box::pin(dialog.pick_folder()),
-                ProjectPicker::Geodata => Box::pin(dialog.pick_file()),
-            },
-        });
-    }
-
-    fn poll_project_picker(&mut self) {
-        let Some(picker) = &mut self.pending_picker else {
-            return;
-        };
-        // The event loop requests another frame even when no input arrives.
-        let mut context = Context::from_waker(Waker::noop());
-        let Poll::Ready(file) = picker.result.as_mut().poll(&mut context) else {
-            return;
-        };
-        let kind = picker.kind;
-        self.pending_picker = None;
-        let Some(file) = file else {
-            return;
-        };
-        let path = file.path().display().to_string();
-        match kind {
-            ProjectPicker::Client => {
-                self.session.ui.client_root = path;
-                self.session.ui.status = "Cliente selecionado. Escolha o tipo e a geodata.".into();
-            }
-            ProjectPicker::Geodata => {
-                self.session.ui.open_path = path;
-                self.session.ui.status =
-                    "Geodata selecionada. Abra o projeto quando terminar.".into();
-            }
-        }
-    }
-
-    fn draw_selection_section(&mut self, ui: &mut egui::Ui, visual_changed: &mut bool) {
-        egui::Grid::new("editor_selection_coordinates")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Geo X");
-                *visual_changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.session.ui.selected.x).clamp_range(0..=2047),
-                    )
-                    .changed();
-                ui.end_row();
-                ui.label("Geo Y");
-                *visual_changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.session.ui.selected.y).clamp_range(0..=2047),
-                    )
-                    .changed();
-                ui.end_row();
-                ui.label("Camada");
-                self.session.ui.visible_layer = self
-                    .session
-                    .ui
-                    .visible_layer
-                    .min(self.session.max_layer_count.saturating_sub(1));
-                let previous_layer = self.session.ui.visible_layer;
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_source("editor_layer_picker")
-                        .selected_text(format!("L{}", self.session.ui.visible_layer))
-                        .show_ui(ui, |ui| {
-                            for layer in 0..self.session.max_layer_count {
-                                ui.selectable_value(
-                                    &mut self.session.ui.visible_layer,
-                                    layer,
-                                    format!("L{layer}"),
-                                );
-                            }
-                        });
-                    *visual_changed |= ui
-                        .checkbox(
-                            &mut self.session.ui.show_selected_layer_only,
-                            "Só selecionada",
-                        )
-                        .changed();
-                });
-                *visual_changed |= self.session.ui.visible_layer != previous_layer;
-            });
-        self.session.ui.selected.layer = self.session.ui.visible_layer;
-        ui.add_space(4.0);
-        egui::Grid::new("editor_selection_brush")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Pincel X");
-                ui.add(
-                    egui::DragValue::new(&mut self.session.ui.brush_width)
-                        .clamp_range(1..=256)
-                        .speed(1),
-                );
-                ui.end_row();
-                ui.label("Pincel Y");
-                ui.add(
-                    egui::DragValue::new(&mut self.session.ui.brush_height)
-                        .clamp_range(1..=256)
-                        .speed(1),
-                );
-                ui.end_row();
-                ui.label("Origem");
-                egui::ComboBox::from_id_source("editor_brush_anchor")
-                    .selected_text(self.session.ui.brush_anchor.label())
-                    .show_ui(ui, |ui| {
-                        for anchor in [BrushAnchor::Left, BrushAnchor::Center, BrushAnchor::Right] {
-                            ui.selectable_value(
-                                &mut self.session.ui.brush_anchor,
-                                anchor,
-                                anchor.label(),
-                            );
-                        }
-                    });
-                ui.end_row();
-            });
-        ui.small(format!(
-            "{} × {} = {} células. {}",
-            self.session.ui.brush_width,
-            self.session.ui.brush_height,
-            self.session.ui.brush_width * self.session.ui.brush_height,
-            self.session.ui.brush_anchor.description(),
-        ));
-        ui.horizontal(|ui| {
-            ui.label("Detalhe L2J");
-            for stride in [1, 2, 4, 8] {
-                *visual_changed |= ui
-                    .selectable_value(
-                        &mut self.session.ui.visual_stride,
-                        stride,
-                        format!("1:{stride}"),
-                    )
-                    .changed();
-            }
-        });
-        ui.add_space(3.0);
-        let block_x = self.session.ui.selected.x / 8;
-        let block_y = self.session.ui.selected.y / 8;
-        let block_kind = self
-            .session
-            .document
-            .block_type(block_x, block_y)
-            .unwrap_or(EditableBlockType::Simple);
-        let label = if block_kind == EditableBlockType::Simple {
-            "Expandir bloco Simple em 64 células"
-        } else {
-            "Selecionar as 64 células do bloco"
-        };
-        let response = ui.add_enabled(self.session.loaded, egui::Button::new(label));
-        if response.clicked() {
-            let selected = self.session.select_current_block_cells();
-            if selected > 0 {
-                *visual_changed = true;
-            }
-        }
-        response.on_hover_text(
-            "Seleciona a grade 8×8 do bloco atual na camada visível. Ao aplicar um preset, um bloco Simple é promovido automaticamente para Complex, permitindo alterar as células individualmente.",
-        );
-        let selection_count = editor_active_selection_count(&self.session.ui);
-        ui.label(
-            egui::RichText::new(format!("{} célula(s) ativa(s)", selection_count))
-                .color(theme_accent(self.session.ui.theme)),
-        );
-    }
-
-    fn draw_passability_section(
-        &mut self,
-        ui: &mut egui::Ui,
-        action: &mut EditorAction,
-        visual_changed: &mut bool,
-    ) {
-        let x = self.session.ui.selected.x;
-        let y = self.session.ui.selected.y;
-        let layer_count = self.session.document.layer_count(x, y).unwrap_or(0);
-        if layer_count > 0 {
-            ui.label(egui::RichText::new("Camadas da célula").strong());
-            let mut requested_layer = None;
-            egui::Grid::new("editor_cell_layers")
-                .num_columns(2)
-                .spacing([16.0, 3.0])
-                .show(ui, |ui| {
-                    ui.small("Camada");
-                    ui.small("Altura");
-                    ui.end_row();
-                    for layer_index in 0..layer_count {
-                        let address = LayerAddress::new(x, y, layer_index);
-                        let active = layer_index == self.session.ui.visible_layer;
-                        if ui
-                            .selectable_label(active, format!("L{layer_index}"))
-                            .clicked()
-                        {
-                            requested_layer = Some(layer_index);
-                        }
-                        ui.monospace(
-                            self.session
-                                .document
-                                .cell(address)
-                                .map(|entry| entry.height.to_string())
-                                .unwrap_or_else(|| "—".into()),
-                        );
-                        ui.end_row();
-                    }
-                });
-            if let Some(layer_index) = requested_layer {
-                self.session.ui.visible_layer = layer_index;
-                self.session.ui.selected.layer = layer_index;
-                self.session.ui.height_input_address = None;
-                *visual_changed = true;
-            }
-            ui.add_space(4.0);
-        }
-        self.session.sync_height_input();
-        let Some(layer) = self.session.document.cell(self.session.ui.selected) else {
-            ui.colored_label(
-                theme_error_color(self.session.ui.theme),
-                "A camada visível não existe nesta coluna.",
-            );
-            return;
-        };
-        let bx = self.session.ui.selected.x / 8;
-        let by = self.session.ui.selected.y / 8;
-        ui.horizontal(|ui| {
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(60.0, 60.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-            chrome::paint_nswe(
-                ui.painter(),
-                rect.shrink(5.0),
-                layer.nswe,
-                theme_accent(self.session.ui.theme),
-                theme_muted_color(self.session.ui.theme),
-            );
-            response.on_hover_text(format!(
-                "NSWE {:04b} — N {}  S {}  W {}  E {}",
-                layer.nswe & 0x0f,
-                if layer.nswe & Direction::North.bit() != 0 {
-                    "aberto"
-                } else {
-                    "bloqueado"
-                },
-                if layer.nswe & Direction::South.bit() != 0 {
-                    "aberto"
-                } else {
-                    "bloqueado"
-                },
-                if layer.nswe & Direction::West.bit() != 0 {
-                    "aberto"
-                } else {
-                    "bloqueado"
-                },
-                if layer.nswe & Direction::East.bit() != 0 {
-                    "aberto"
-                } else {
-                    "bloqueado"
-                },
-            ));
-            ui.vertical(|ui| {
-                ui.label(format!("Altura: {}", layer.height));
-                ui.label(format!("NSWE: {:04b}", layer.nswe));
-                ui.label(format!(
-                    "Camadas: {}",
-                    self.session
-                        .document
-                        .layer_count(self.session.ui.selected.x, self.session.ui.selected.y)
-                        .unwrap_or(0)
-                ));
-            });
-        });
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Editar altura").strong());
-        ui.horizontal(|ui| {
-            ui.label("Nova altura");
-            ui.add(
-                egui::DragValue::new(&mut self.session.ui.height_input)
-                    .speed(f64::from(l2j::HEIGHT_STEP))
-                    .clamp_range(
-                        i32::from(l2j::MIN_EDITABLE_HEIGHT)..=i32::from(l2j::MAX_EDITABLE_HEIGHT),
-                    ),
-            );
-            if ui.button("Aplicar").clicked() {
-                *action = EditorAction::SetHeight(self.session.ui.height_input);
-            }
-        });
-        ui.checkbox(
-            &mut self.session.ui.keyboard_height_adjust,
-            "Ajustar altura com as setas Cima/Baixo",
-        )
-        .on_hover_text(
-            "Com o canvas do mapa em foco, a seta Cima sobe e a seta Baixo desce em 8 unidades. A alteração é aplicada à célula, pincel ou seleção ativa.",
-        );
-        ui.small("Valores são ajustados para múltiplos de 8 e aplicados às células ativas.");
-        ui.label(
-            egui::RichText::new(format!(
-                "Bloco {bx},{by} · {:?}{}",
-                self.session
-                    .document
-                    .block_type(bx, by)
-                    .unwrap_or(EditableBlockType::Simple),
-                if self.session.document.is_block_dirty(bx, by) {
-                    " · alterado"
-                } else {
-                    ""
-                }
-            ))
-            .size(egui::TextStyle::Small.resolve(ui.style()).size + 2.0),
-        );
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Preset de passabilidade").strong());
-        ui.label(
-            egui::RichText::new("Selecione as células no mapa e clique no padrão NSWE a aplicar.")
-                .size(egui::TextStyle::Small.resolve(ui.style()).size + 2.0),
-        );
-        let selected_mask = layer.nswe & 0x0f;
-        ui.horizontal_wrapped(|ui| {
-            for mask in NSWE_PRESET_MASKS {
-                let response = draw_nswe_preset_button(ui, mask, mask == selected_mask);
-                if response.clicked() {
-                    *action = EditorAction::ApplyPreset(mask);
-                }
-                response.on_hover_text(nswe_preset_tooltip(mask));
-            }
-        });
-    }
-
-    fn draw_block_section(&mut self, ui: &mut egui::Ui, action: &mut EditorAction) {
-        let bx = self.session.ui.selected.x / 8;
-        let by = self.session.ui.selected.y / 8;
-        ui.label(format!(
-            "Tipo atual: {:?}",
-            self.session
-                .document
-                .block_type(bx, by)
-                .unwrap_or(EditableBlockType::Simple)
-        ));
-        let current = self
-            .session
-            .document
-            .block_type(bx, by)
-            .unwrap_or(EditableBlockType::Simple);
-        ui.horizontal(|ui| {
-            for (label, kind) in [
-                ("Simple", EditableBlockType::Simple),
-                ("Complex", EditableBlockType::Complex),
-                ("Multiple", EditableBlockType::Multilayer),
-            ] {
-                if ui.selectable_label(current == kind, label).clicked() {
-                    *action = EditorAction::Convert(kind);
-                }
-            }
-        });
-        ui.add_space(4.0);
-        if ui.button("Restaurar bloco-base").clicked() {
-            *action = EditorAction::RestoreBlock;
-        }
-        ui.small("A restauração descarta somente as alterações do bloco atual.");
-    }
-
-    fn draw_visualization_section(&mut self, ui: &mut egui::Ui, visual_changed: &mut bool) {
-        // Draw-time only: no mesh rebuild, so this is not a `visual_changed`.
-        ui.checkbox(
-            &mut self.session.ui.hide_all_blocks,
-            "Ocultar todos os blocos",
-        )
-        .on_hover_text("Exibe apenas o mapa, sem nenhum bloco de geodata.");
-        ui.add_enabled_ui(!self.session.ui.hide_all_blocks, |ui| {
-            self.draw_block_visibility_options(ui, visual_changed);
-        });
-        ui.small("Mouse direito: olhar · esquerdo + direito: subir/descer.");
-        ui.add_space(4.0);
-        ui.label(format!(
-            "{} blocos alterados",
-            self.session.document.changed_blocks()
-        ));
-        if self.session.loaded {
-            ui.small(format!("{} pacotes de contexto", self.package_count));
-        }
-    }
-
-    fn draw_block_visibility_options(&mut self, ui: &mut egui::Ui, visual_changed: &mut bool) {
-        *visual_changed |= ui
-            .checkbox(
-                &mut self.session.ui.hide_fully_open_blocks,
-                "Ocultar blocos 100% livres",
-            )
-            .on_hover_text(
-                "Oculta blocos Simple e todas as células sem qualquer direção bloqueada.",
-            )
-            .changed();
-        ui.add_enabled_ui(!self.session.ui.hide_fully_open_blocks, |ui| {
-            *visual_changed |= ui
-                .checkbox(
-                    &mut self.session.ui.show_all_open_cells,
-                    "Mostrar toda a geodata aberta",
-                )
-                .changed();
-            if !self.session.ui.show_all_open_cells {
-                ui.horizontal(|ui| {
-                    ui.label("Contexto aberto");
-                    for radius in [8, 16, 32, 64] {
-                        *visual_changed |= ui
-                            .selectable_value(
-                                &mut self.session.ui.open_context_radius,
-                                radius,
-                                radius.to_string(),
-                            )
-                            .changed();
-                    }
-                });
-            }
-        });
-        if self.session.ui.hide_fully_open_blocks {
-            ui.small("Somente células com algum bloqueio permanecem visíveis.");
-        }
-    }
-
-    fn draw_editor_status(&self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let [camera_x, camera_y, camera_z] =
-            camera_location(self.preview.source_map.bounds, self.preview.camera.position);
-        let bx = self.session.ui.selected.x / 8;
-        let by = self.session.ui.selected.y / 8;
-        let map_name = if self.session.loaded {
-            self.preview.source_map.name.as_str()
-        } else {
-            "Sem projeto"
-        };
-        let summary_width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(summary_width, 20.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(egui::RichText::new(format!("MAPA: {map_name}")).strong());
-                ui.separator();
-                ui.label(format!(
-                    "GEO: {},{} L{}",
-                    self.session.ui.selected.x,
-                    self.session.ui.selected.y,
-                    self.session.ui.visible_layer
-                ));
-                ui.separator();
-                ui.label(format!("BLOCO: {bx},{by}"));
-                ui.separator();
-                ui.label(format!(
-                    "SELEÇÃO: {}",
-                    editor_active_selection_count(&self.session.ui)
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "ALTERADOS: {}",
-                    self.session.document.changed_blocks()
-                ));
-                ui.separator();
-                ui.monospace(format!("CÂMERA: {camera_x} {camera_y} {camera_z}"));
-            },
-        );
-        ui.separator();
-        let status = if self.session.ui.status.is_empty() {
-            "Pronto. Clique para selecionar; Shift adiciona; Ctrl segue uma faixa; Esc limpa."
-        } else {
-            &self.session.ui.status
-        };
-        let status_color = editor_status_color(status, self.session.ui.theme);
-        ui.add_sized(
-            [ui.available_width(), 18.0],
-            egui::Label::new(egui::RichText::new(status).small().color(status_color))
-                .truncate(true),
-        )
-        .on_hover_text(status);
-    }
-}
-
-impl<H> EditorView<H> {
     fn apply(&mut self, action: EditorAction) {
         if self.loading.is_project_loading() {
             return;
@@ -2242,18 +759,6 @@ impl<H> EditorView<H> {
 }
 
 impl EditorView {
-    fn pick(&self) -> Option<LayerAddress> {
-        let position = self.host.last_cursor?;
-        let viewport = viewport_pixels(
-            self.viewport,
-            self.host.window.scale_factor() as f32,
-            [self.preview.config.width, self.preview.config.height],
-        );
-        self.pick_in(viewport, [position.x as f32, position.y as f32])
-    }
-}
-
-impl<H> EditorView<H> {
     fn pick_in(&self, viewport: Viewport, point: [f32; 2]) -> Option<LayerAddress> {
         let [x, y] = viewport_ndc(viewport, point)?;
         let width = viewport.width();
@@ -2669,81 +1174,6 @@ fn viewport_ndc(rect: Viewport, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
     ])
 }
 
-fn theme_extreme_bg(theme: EditorTheme) -> egui::Color32 {
-    chrome::background(theme)
-}
-
-fn theme_accent(theme: EditorTheme) -> egui::Color32 {
-    chrome::accent(theme)
-}
-
-/// Secondary text for status messages and supporting details.
-fn theme_muted_color(theme: EditorTheme) -> egui::Color32 {
-    match theme {
-        EditorTheme::Dark => egui::Color32::from_gray(160),
-        EditorTheme::Light => egui::Color32::from_rgb(95, 100, 108),
-    }
-}
-
-/// Success text: "project open", saved/loaded status messages.
-fn theme_success_color(theme: EditorTheme) -> egui::Color32 {
-    match theme {
-        EditorTheme::Dark => egui::Color32::from_rgb(112, 204, 145),
-        EditorTheme::Light => egui::Color32::from_rgb(24, 128, 68),
-    }
-}
-
-/// Error/warning text: failed operations, rejected input, missing layers.
-fn theme_error_color(theme: EditorTheme) -> egui::Color32 {
-    match theme {
-        EditorTheme::Dark => egui::Color32::from_rgb(255, 145, 120),
-        EditorTheme::Light => egui::Color32::from_rgb(190, 55, 35),
-    }
-}
-
-fn apply_editor_theme(context: &egui::Context, theme: EditorTheme) {
-    chrome::apply_theme(context, theme);
-}
-
-fn inspector_section(
-    ui: &mut egui::Ui,
-    title: &str,
-    open: bool,
-    content: impl FnOnce(&mut egui::Ui),
-) {
-    egui::Frame::none()
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-                .default_open(open)
-                .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    content(ui);
-                    ui.add_space(6.0);
-                });
-        });
-    ui.add_space(2.0);
-}
-
-fn editor_status_color(status: &str, theme: EditorTheme) -> egui::Color32 {
-    if status.starts_with("Falha") || status.contains("recusada") || status.contains("inválid") {
-        theme_error_color(theme)
-    } else if status.starts_with("Salvo")
-        || status.starts_with("Projeto carregado")
-        || status.starts_with("NSWE alterado")
-        || status.starts_with("NSWE liberado")
-    {
-        theme_success_color(theme)
-    } else {
-        theme_muted_color(theme)
-    }
-}
-
-// The legacy editors present every NSWE combination as a direct preset, with
-// the fully open cell first. Keeping this order makes the common correction
-// quick to reach while still exposing all four-direction combinations.
 const NSWE_PRESET_MASKS: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
 fn nswe_preset_tooltip(mask: u8) -> String {
@@ -2761,40 +1191,6 @@ fn nswe_preset_tooltip(mask: u8) -> String {
         state(Direction::West),
         state(Direction::East),
     )
-}
-
-/// Vector presets share their direction grammar with the cell summary.
-fn draw_nswe_preset_button(ui: &mut egui::Ui, mask: u8, selected: bool) -> egui::Response {
-    let response = ui.add(
-        egui::Button::new("")
-            .min_size(egui::vec2(42.0, 42.0))
-            .selected(selected),
-    );
-    chrome::paint_nswe(
-        ui.painter(),
-        response.rect.shrink(4.0),
-        mask,
-        ui.visuals().selection.stroke.color,
-        ui.visuals().weak_text_color(),
-    );
-    response
-}
-
-fn selected_path_label(ui: &mut egui::Ui, value: &str, empty_message: &str) {
-    let text = if value.trim().is_empty() {
-        empty_message
-    } else {
-        value
-    };
-    egui::Frame::none()
-        .fill(ui.visuals().extreme_bg_color)
-        .rounding(3.0)
-        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-        .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 1.0).max(0.0));
-            ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).truncate(true))
-                .on_hover_text(text);
-        });
 }
 
 fn dialog_directory(value: &str) -> Option<PathBuf> {
@@ -3722,98 +2118,25 @@ impl Camera {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum KeyCode {
+    KeyW,
+    KeyS,
+    KeyA,
+    KeyD,
+    KeyQ,
+    KeyE,
+    Shift,
+}
 #[derive(Default)]
 struct CameraInput {
     pressed: HashSet<KeyCode>,
-    rotating: bool,
-    raw_mouse: bool,
-    cursor: Option<PhysicalPosition<f64>>,
     left_pressed: bool,
     right_pressed: bool,
     dual_button_navigation: bool,
 }
 
 impl CameraInput {
-    fn handle(&mut self, event: &WindowEvent, camera: &mut Camera, bounds: Box3, window: &Window) {
-        match event {
-            WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else {
-                    return;
-                };
-                match event.state {
-                    ElementState::Pressed => {
-                        if code == KeyCode::Home && !event.repeat {
-                            camera.reset(bounds);
-                        }
-                        self.pressed.insert(code);
-                    }
-                    ElementState::Released => {
-                        self.pressed.remove(&code);
-                    }
-                }
-            }
-            WindowEvent::MouseInput {
-                button: MouseButton::Right,
-                state,
-                ..
-            } => {
-                self.right_pressed = *state == ElementState::Pressed;
-                self.update_dual_button_navigation();
-                if self.right_pressed {
-                    self.rotating = true;
-                    self.raw_mouse = capture_cursor(window);
-                } else {
-                    self.stop_rotating(window);
-                }
-                self.cursor = None;
-            }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state,
-                ..
-            } => {
-                self.left_pressed = *state == ElementState::Pressed;
-                self.update_dual_button_navigation();
-                self.cursor = None;
-            }
-            WindowEvent::Focused(false) => {
-                self.left_pressed = false;
-                self.right_pressed = false;
-                self.dual_button_navigation = false;
-                self.stop_rotating(window);
-            }
-            WindowEvent::CursorMoved { position, .. } if self.rotating && !self.raw_mouse => {
-                if let Some(previous) = self.cursor.replace(*position) {
-                    self.apply_mouse_motion(
-                        camera,
-                        position.x - previous.x,
-                        position.y - previous.y,
-                    );
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let amount = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => *y,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32 / 50.0,
-                };
-                camera.position = add(
-                    camera.position,
-                    scale(camera.forward(), amount * camera.speed * 0.12),
-                );
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_device(&mut self, event: &DeviceEvent, camera: &mut Camera) {
-        if !self.rotating || !self.raw_mouse {
-            return;
-        }
-        if let DeviceEvent::MouseMotion { delta } = event {
-            self.apply_mouse_motion(camera, delta.0, delta.1);
-        }
-    }
-
     fn set_button(&mut self, session: &mut EditorSession, right: bool, down: bool) {
         if right {
             self.right_pressed = down;
@@ -3847,20 +2170,11 @@ impl CameraInput {
         }
     }
 
-    fn stop_rotating(&mut self, window: &Window) {
-        self.rotating = false;
-        self.raw_mouse = false;
-        self.cursor = None;
-        let _ = window.set_cursor_grab(CursorGrabMode::None);
-        window.set_cursor_visible(true);
-    }
-
     fn update_camera(&self, camera: &mut Camera, elapsed: f32) {
         let forward = camera.forward();
         let horizontal_forward = normalize([forward[0], 0.0, forward[2]]);
         let right = normalize([-horizontal_forward[2], 0.0, horizontal_forward[0]]);
-        let moving_fast = self.pressed.contains(&KeyCode::ShiftLeft)
-            || self.pressed.contains(&KeyCode::ShiftRight);
+        let moving_fast = self.pressed.contains(&KeyCode::Shift);
         let speed = if moving_fast { 1.0 } else { NORMAL_MOVE_SPEED };
         let distance = camera.speed * elapsed * speed;
         if self.pressed.contains(&KeyCode::KeyW) {
@@ -3882,15 +2196,6 @@ impl CameraInput {
             camera.position[1] -= distance;
         }
     }
-}
-
-/// Mirrors GLFW_CURSOR_DISABLED from the old viewer. Locked gives raw deltas
-/// on Windows; confined keeps a usable fallback for adapters that reject it.
-fn capture_cursor(window: &Window) -> bool {
-    let grabbed = window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
-        || window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
-    window.set_cursor_visible(!grabbed);
-    grabbed
 }
 
 fn rotate_camera(camera: &mut Camera, delta_x: f64, delta_y: f64) {
@@ -6730,7 +5035,7 @@ mod tests {
 
         let mut fast_input = CameraInput::default();
         fast_input.pressed.insert(KeyCode::KeyW);
-        fast_input.pressed.insert(KeyCode::ShiftLeft);
+        fast_input.pressed.insert(KeyCode::Shift);
         let mut fast_camera = Camera {
             position: [0.0, 0.0, 0.0],
             yaw: 0.0,

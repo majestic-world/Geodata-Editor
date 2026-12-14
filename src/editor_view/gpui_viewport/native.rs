@@ -40,7 +40,7 @@ fn id(window: &impl HasWindowHandle) -> Result<isize> {
     }
 }
 
-pub(super) struct Child {
+pub(in crate::editor_view) struct Child {
     window: baseview::Window,
     hwnd: HWND,
     frame: Option<(RECT, Option<RECT>)>,

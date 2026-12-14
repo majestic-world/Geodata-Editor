@@ -170,10 +170,9 @@ impl LoadingState {
     }
 }
 
-impl<H> EditorView<H> {
+impl EditorView {
     pub(super) fn open_project(&mut self) {
         if self.loading.is_busy()
-            || self.pending_picker.is_some()
             || self.session.picker.is_some()
             || self.session.ui.pending_flavour.is_some()
         {
@@ -277,7 +276,6 @@ impl<H> EditorView<H> {
                 self.session.ui.rectangle_start = None;
                 self.session.ui.line_start = None;
                 self.session.ui.pending_plain_selection = false;
-                self.session.ui.height_input_address = None;
                 self.session.ui.pending_flavour = None;
                 self.session.loaded = true;
                 self.preview.camera.reset(self.preview.source_map.bounds);
@@ -383,7 +381,6 @@ fn prepare_project(mut settings: ProjectSettings, gpu: GpuContext) -> ProjectOut
     settings.ui.rectangle_start = None;
     settings.ui.line_start = None;
     settings.ui.pending_plain_selection = false;
-    settings.ui.height_input_address = None;
     let mut overlays = OverlayMeshes::new(&gpu.device);
     overlays.refresh(
         &gpu.device,

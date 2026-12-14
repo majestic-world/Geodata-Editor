@@ -9,6 +9,7 @@ build:
 	powershell -NoProfile -Command "New-Item -ItemType Directory -Path 'dist' -Force | Out-Null"
 	powershell -NoProfile -Command "Copy-Item -LiteralPath 'target\release\$(CARGO_BIN).exe' -Destination 'dist\$(EDITOR_EXE)' -Force"
 	powershell -NoProfile -Command "Copy-Item -LiteralPath 'LICENSE' -Destination 'dist\LICENSE' -Force"
+	powershell -NoProfile -Command "Copy-Item -Path 'resources\fonts\*-OFL.txt' -Destination 'dist' -Force"
 
 tests:
 	cargo test
