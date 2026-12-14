@@ -23,8 +23,8 @@ use windows::UI::ViewManagement::UISettings;
 use winsafe::RECT;
 
 use super::{
-    CameraInput, EditorAction, EditorOptions, EditorView, Preview, add, camera_location, scale,
-    welcome_source_map,
+    CameraInput, EditorAction, EditorOptions, EditorView, Preview, add, camera_location,
+    frames::Paint, scale, welcome_source_map,
 };
 use crate::{
     editor,
@@ -102,6 +102,7 @@ struct Workspace {
     popup_focus: FocusHandle,
     overlay: Option<Overlay>,
     look: Option<native::Look>,
+    tick_pending: bool,
     origin: Point<Pixels>,
 }
 
@@ -122,8 +123,8 @@ impl Workspace {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.release();
-                cx.notify();
             }
+            cx.notify();
         })
         .detach();
         cx.on_focus_out(&focus, window, |this, _, _, cx| {
@@ -135,13 +136,24 @@ impl Workspace {
             if !visibility.is_visible() {
                 this.release();
             }
+            if let Ok(view) = &mut this.view {
+                view.frames.invalidate();
+            }
             cx.notify();
         })
         .detach();
         let (tx, rx) = async_channel::bounded(1);
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        if let Ok(view) = &mut this.view {
+                            view.frames.invalidate();
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -162,6 +174,7 @@ impl Workspace {
             tip: None,
             hover_task: None,
             look: None,
+            tick_pending: false,
             origin: Point::default(),
         }
     }
@@ -184,6 +197,10 @@ impl Workspace {
         ))?;
         let direct = options.input.is_some();
         let mut view = EditorView::with_host(child, preview, options, editor::load_memory());
+        if view.preview.supports_samples(view.rendering.samples) {
+            view.set_samples(view.rendering.samples);
+        }
+        view.rendering.samples = view.preview.samples;
         view.wake = Some(std::sync::Arc::new(move || {
             let _ = tx.try_send(());
         }));
@@ -379,12 +396,47 @@ impl Workspace {
         cx.notify();
     }
 
+    // Wait for display ticks without dirtying the whole GPUI tree. Keep one
+    // callback outstanding even when multiple input events arrive in a tick.
+    fn schedule_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tick_pending || !window.is_visible() || !window.is_window_active() {
+            return;
+        }
+        self.tick_pending = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.tick_pending = false;
+            if !window.is_visible() || !window.is_window_active() {
+                return;
+            }
+            let Ok(view) = &mut this.view else { return };
+            let moving = !view.preview.input.pressed.is_empty();
+            let now = Instant::now();
+            if view.frames.due(now) {
+                Self::drain_motion(view, this.look.as_ref());
+                if moving || view.frames.paint(&view.preview.camera, now) == Paint::Draw {
+                    cx.notify();
+                    return;
+                }
+            }
+            if moving
+                || this.look.is_some()
+                || view.frames.paint(&view.preview.camera, now) == Paint::Wait
+            {
+                this.schedule_tick(window, cx);
+            }
+        });
+    }
+
     fn frame(
         &mut self,
         bounds: Bounds<Pixels>,
         cover: Option<Bounds<Pixels>>,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Result<()> {
+        if !window.is_visible() {
+            return Ok(());
+        }
         self.origin = bounds.origin;
         let Ok(view) = &mut self.view else {
             return Ok(());
@@ -419,12 +471,25 @@ impl Workspace {
         let size = PhysicalSize::new(width, height);
         if size != view.preview.size {
             view.preview.resize(size);
+            view.frames.invalidate();
         }
         view.viewport = super::Viewport {
             w: width as f32,
             h: height as f32,
             ..Default::default()
         };
+        if view.session.overlay_dirty && !view.session.ui.filters.hide_all_blocks {
+            view.frames.invalidate();
+        }
+        let started = Instant::now();
+        match view.frames.paint(&view.preview.camera, started) {
+            Paint::Idle => return Ok(()),
+            Paint::Wait => {
+                self.schedule_tick(window, cx);
+                return Ok(());
+            }
+            Paint::Draw => {}
+        }
         let output = match view.preview.surface.get_current_texture() {
             Ok(output) => output,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -446,6 +511,8 @@ impl Workspace {
         view.draw_scene(&mut encoder, &target, view.viewport);
         view.preview.queue.submit([encoder.finish()]);
         output.present();
+        view.frames
+            .presented(view.preview.camera, started, view.rendering.fps);
         Ok(())
     }
 }
@@ -502,9 +569,9 @@ impl Render for Workspace {
             }
         }
         let view = self.view.as_mut().expect("attached viewport");
-        Self::drain_motion(view, self.look.as_ref());
+        let active = window.is_visible() && window.is_window_active();
         let preview = &mut view.preview;
-        let moving = !preview.input.pressed.is_empty();
+        let moving = active && !preview.input.pressed.is_empty();
         if moving {
             if window.modifiers().shift {
                 preview.input.pressed.insert(KeyCode::Shift);
@@ -516,8 +583,8 @@ impl Render for Workspace {
             preview.input.pressed.remove(&KeyCode::Shift);
             preview.last_frame = Instant::now();
         }
-        if moving || self.look.is_some() {
-            window.request_animation_frame();
+        if active && (moving || self.look.is_some()) {
+            self.schedule_tick(window, cx);
         }
         let width = f32::from(window.viewport_size().width);
         let panel_width = self.panel_width.min((width - 396.).max(320.));
@@ -557,7 +624,7 @@ impl Render for Workspace {
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
                         this.update(cx, |this, cx| {
-                            if let Err(error) = this.frame(bounds, cover, window) {
+                            if let Err(error) = this.frame(bounds, cover, window, cx) {
                                 this.release();
                                 this.view = Err((error, theme));
                                 cx.notify();

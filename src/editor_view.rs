@@ -21,6 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use dpi::PhysicalSize;
 use wgpu::util::DeviceExt;
 
+mod frames;
 mod loading;
 mod overlays;
 mod session;
@@ -123,14 +124,66 @@ fn welcome_source_map(options: &EditorOptions) -> SourceMap {
 
 const WINDOW_TITLE: &str = concat!("Geodata Editor By Mk — v", env!("CARGO_PKG_VERSION"));
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
-/// 4x is the universally supported multisample count and already removes
-/// nearly all of the aliasing on this scene's long thin silhouettes.
-const MSAA_SAMPLE_COUNT: u32 = 4;
+const DEFAULT_SAMPLES: u32 = 4;
 const MOUSE_LOOK_SENSITIVITY: f32 = 0.002;
 const MOUSE_ELEVATION_SENSITIVITY: f32 = 0.0012;
 // Keyboard navigation is intentionally precise; hold Shift to return to the
 // original full traversal speed for moving across an entire map.
 const NORMAL_MOVE_SPEED: f32 = 0.08;
+
+struct SampleSupport {
+    x2: bool,
+    x4: bool,
+}
+
+impl SampleSupport {
+    fn for_adapter(adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> Self {
+        Self::from_flags(
+            adapter.features(),
+            adapter.get_texture_format_features(format).flags,
+            adapter.get_texture_format_features(DEPTH_FORMAT).flags,
+        )
+    }
+
+    fn from_flags(
+        features: wgpu::Features,
+        color: wgpu::TextureFormatFeatureFlags,
+        depth: wgpu::TextureFormatFeatureFlags,
+    ) -> Self {
+        let can_resolve = |count| {
+            color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+                && color.sample_count_supported(count)
+                && depth.sample_count_supported(count)
+        };
+        Self {
+            // WebGPU only exposes 1x and 4x without the native format feature.
+            x2: features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+                && can_resolve(2),
+            x4: can_resolve(4),
+        }
+    }
+
+    fn required_features(&self) -> wgpu::Features {
+        if self.x2 {
+            wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        } else {
+            wgpu::Features::empty()
+        }
+    }
+
+    fn supports(&self, count: u32) -> bool {
+        match count {
+            1 => true,
+            2 => self.x2,
+            4 => self.x4,
+            _ => false,
+        }
+    }
+
+    fn default_samples(&self) -> u32 {
+        if self.x4 { DEFAULT_SAMPLES } else { 1 }
+    }
+}
 
 struct Preview {
     surface: wgpu::Surface<'static>,
@@ -138,14 +191,11 @@ struct Preview {
     queue: Arc<wgpu::Queue>,
     config: wgpu::SurfaceConfiguration,
     size: PhysicalSize<u32>,
-    depth_view: wgpu::TextureView,
-    msaa_view: wgpu::TextureView,
-    triangle_pipeline: wgpu::RenderPipeline,
-    triangle_no_cull_pipeline: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
-    geodata_line_pipeline: wgpu::RenderPipeline,
-    geodata_overlay_pipeline: wgpu::RenderPipeline,
-    nswe_icon_pipeline: wgpu::RenderPipeline,
+    samples: u32,
+    sample_support: SampleSupport,
+    targets: RenderTargets,
+    pipeline_resources: PreviewPipelineResources,
+    pipelines: PreviewPipelines,
     nswe_icon_bind_group: wgpu::BindGroup,
     textured_pipelines: Arc<TexturedPipelineResources>,
     material_texture_layout: Arc<wgpu::BindGroupLayout>,
@@ -174,17 +224,6 @@ impl Preview {
             })
             .await
             .ok_or_else(|| AppError::Missing("no compatible graphics adapter found".into()))?;
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("geodata-editor-device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                },
-                None,
-            )
-            .await
-            .map_err(|error| AppError::InvalidData(format!("can't create GPU device: {error}")))?;
         let capabilities = surface.get_capabilities(&adapter);
         let format = capabilities
             .formats
@@ -193,6 +232,19 @@ impl Preview {
             .find(wgpu::TextureFormat::is_srgb)
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| AppError::Missing("graphics adapter has no surface format".into()))?;
+        let sample_support = SampleSupport::for_adapter(&adapter, format);
+        let samples = sample_support.default_samples();
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("geodata-editor-device"),
+                    required_features: sample_support.required_features(),
+                    required_limits: wgpu::Limits::default(),
+                },
+                None,
+            )
+            .await
+            .map_err(|error| AppError::InvalidData(format!("can't create GPU device: {error}")))?;
         let present_mode = capabilities
             .present_modes
             .iter()
@@ -235,23 +287,19 @@ impl Preview {
                 resource: camera_buffer.as_entire_binding(),
             }],
         });
-        let (triangle_pipeline, triangle_no_cull_pipeline, line_pipeline) =
-            create_pipelines(&device, &camera_layout, format);
-        let (_, _, geodata_line_pipeline) =
-            create_geodata_pipelines(&device, &camera_layout, format);
-        let geodata_overlay_pipeline =
-            create_geodata_overlay_pipeline(&device, &camera_layout, format);
-        let (nswe_icon_pipeline, nswe_icon_bind_group) =
-            create_nswe_icon_resources(&device, &queue, &camera_layout, format);
+        let (atlas_layout, nswe_icon_bind_group) = create_nswe_icon_resources(&device, &queue);
+        let pipeline_resources =
+            PreviewPipelineResources::new(&device, &camera_layout, &atlas_layout);
+        let pipelines = pipeline_resources.compile(&device, format, samples);
         let material_texture_layout = create_material_texture_layout(&device);
         let textured_pipelines = Arc::new(TexturedPipelineResources::new(
             &device,
             &camera_layout,
             &material_texture_layout,
             format,
+            samples,
         ));
-        let depth_view = create_depth_view(&device, &config);
-        let msaa_view = create_msaa_view(&device, &config);
+        let targets = RenderTargets::new(&device, &config, samples);
         let collision_meshes = CollisionMeshes::new(&device, &source_map, origin);
 
         Ok(Self {
@@ -260,14 +308,11 @@ impl Preview {
             queue: Arc::new(queue),
             config,
             size,
-            depth_view,
-            msaa_view,
-            triangle_pipeline,
-            triangle_no_cull_pipeline,
-            line_pipeline,
-            geodata_line_pipeline,
-            geodata_overlay_pipeline,
-            nswe_icon_pipeline,
+            samples,
+            sample_support,
+            targets,
+            pipeline_resources,
+            pipelines,
             nswe_icon_bind_group,
             textured_pipelines,
             material_texture_layout: Arc::new(material_texture_layout),
@@ -282,25 +327,31 @@ impl Preview {
         })
     }
 
+    fn supports_samples(&self, count: u32) -> bool {
+        self.sample_support.supports(count)
+    }
+
     fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        self.size = size;
-        self.config.width = size.width;
-        self.config.height = size.height;
+        if size != self.size {
+            self.size = size;
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.targets = RenderTargets::new(&self.device, &self.config, self.samples);
+        }
+        // A lost surface also needs reconfiguration at the same size.
         self.surface.configure(&self.device, &self.config);
-        self.depth_view = create_depth_view(&self.device, &self.config);
-        self.msaa_view = create_msaa_view(&self.device, &self.config);
     }
 
     fn draw_collision_meshes<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, lines: bool) {
         let pipeline = if lines {
-            &self.line_pipeline
+            &self.pipelines.line
         } else if self.ui.culling {
-            &self.triangle_pipeline
+            &self.pipelines.triangle
         } else {
-            &self.triangle_no_cull_pipeline
+            &self.pipelines.triangle_no_cull
         };
         for mesh in [
             &self.collision_meshes.terrain,
@@ -316,6 +367,8 @@ impl Preview {
 struct EditorView {
     preview: Preview,
     host: gpui_viewport::native::Child,
+    frames: frames::Frames,
+    rendering: editor::RenderPreferences,
     session: EditorSession,
     package_count: usize,
     viewport: Viewport,
@@ -594,6 +647,8 @@ impl EditorView {
         Self {
             preview,
             host,
+            frames: frames::Frames::default(),
+            rendering: memory.rendering,
             session: EditorSession::new(Document::blank(), false, ui),
             package_count: 0,
             viewport: Viewport::default(),
@@ -606,13 +661,37 @@ impl EditorView {
 }
 
 impl EditorView {
+    fn set_samples(&mut self, count: u32) {
+        let preview = &mut self.preview;
+        if count == preview.samples || !preview.supports_samples(count) || self.loading.is_busy() {
+            return;
+        }
+
+        // The worker drops its GPU context before publishing the completed scene.
+        let resources = Arc::get_mut(&mut preview.textured_pipelines)
+            .expect("only the active loader shares textured pipeline resources");
+        resources.samples = count;
+        if let Some(scene) = &mut self.textured_scene {
+            scene.rebuild_pipelines(&preview.device, resources);
+        }
+        preview.pipelines =
+            preview
+                .pipeline_resources
+                .compile(&preview.device, preview.config.format, count);
+        preview.targets = RenderTargets::new(&preview.device, &preview.config, count);
+        preview.samples = count;
+    }
+
     fn draw_scene<'a>(
         &'a mut self,
         encoder: &'a mut wgpu::CommandEncoder,
         view: &'a wgpu::TextureView,
         viewport: Viewport,
     ) {
-        if self.session.overlay_dirty || self.overlays.needs_icons(&self.session.ui) {
+        let blocks_visible = self.session.loaded && !self.session.ui.filters.hide_all_blocks;
+        if blocks_visible
+            && (self.session.overlay_dirty || self.overlays.needs_icons(&self.session.ui))
+        {
             self.refresh_editor_meshes();
         }
         let uniform = CameraUniform::new(
@@ -626,35 +705,16 @@ impl EditorView {
             0,
             bytemuck::bytes_of(&uniform),
         );
+        if blocks_visible {
+            self.overlays.update_visibility(&uniform.view_projection);
+        }
         if self.session.ui.filters.textured_view {
             if let Some(scene) = &mut self.textured_scene {
                 scene.update_view(&uniform.view_projection, self.preview.camera.forward());
             }
         }
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("editor-render-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.preview.msaa_view,
-                    resolve_target: Some(view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        // The multisampled samples are only needed for the
-                        // resolve, never read back afterwards.
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.preview.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut pass = self.preview.targets.begin_pass(encoder, view);
             pass.set_viewport(
                 viewport.left(),
                 viewport.top(),
@@ -671,11 +731,10 @@ impl EditorView {
                     _ => self.preview.draw_collision_meshes(&mut pass, false),
                 }
             }
-            let blocks_visible = self.session.loaded && !self.session.ui.filters.hide_all_blocks;
             if blocks_visible {
                 self.overlays.draw_geodata(
                     &mut pass,
-                    &self.preview.geodata_overlay_pipeline,
+                    &self.preview.pipelines.geodata_overlay,
                     &self.preview.camera_bind_group,
                     false,
                 );
@@ -684,7 +743,7 @@ impl EditorView {
                 if self.session.ui.filters.show_nswe_icons {
                     self.overlays.draw_icons(
                         &mut pass,
-                        &self.preview.nswe_icon_pipeline,
+                        &self.preview.pipelines.nswe_icon,
                         &self.preview.camera_bind_group,
                         &self.preview.nswe_icon_bind_group,
                     );
@@ -697,7 +756,7 @@ impl EditorView {
                 if blocks_visible {
                     self.overlays.draw_geodata(
                         &mut pass,
-                        &self.preview.geodata_line_pipeline,
+                        &self.preview.pipelines.geodata_line,
                         &self.preview.camera_bind_group,
                         true,
                     );
@@ -709,10 +768,11 @@ impl EditorView {
 
 impl EditorView {
     fn persist_memory(&self) -> Result<()> {
-        if let Some(memory) = self
-            .loading
-            .active_memory(&self.session.document, self.session.ui.theme)
-        {
+        if let Some(memory) = self.loading.active_memory(
+            &self.session.document,
+            self.session.ui.theme,
+            self.rendering,
+        ) {
             return editor::save_memory(&memory);
         }
         editor::save_memory(&EditorMemory {
@@ -720,6 +780,7 @@ impl EditorView {
             geodata_path: self.session.ui.open_path.trim().to_owned(),
             map_type: self.session.ui.map_type,
             theme: self.session.ui.theme,
+            rendering: self.rendering,
         })
     }
 
@@ -740,7 +801,13 @@ impl EditorView {
         let [x, y] = viewport_ndc(viewport, point)?;
         let width = viewport.width();
         let height = viewport.height();
-        let forward = self.preview.camera.forward();
+        // Camera input may already be ahead of the last frame the user saw.
+        let camera = self
+            .frames
+            .displayed
+            .as_ref()
+            .unwrap_or(&self.preview.camera);
+        let forward = camera.forward();
         let right = normalize(cross(forward, [0.0, 1.0, 0.0]));
         let up = cross(right, forward);
         let aspect = width / height;
@@ -760,9 +827,9 @@ impl EditorView {
         // different step (or miss it completely) as soon as the cursor was
         // over stairs, bridges or a multilayer block.
         let ray_origin = [
-            self.preview.camera.position[0] + origin.x,
-            self.preview.camera.position[1] + origin.y,
-            self.preview.camera.position[2] + origin.z,
+            camera.position[0] + origin.x,
+            camera.position[1] + origin.y,
+            camera.position[2] + origin.z,
         ];
         pick_l2j_ray(
             &self.session.document,
@@ -1836,8 +1903,10 @@ struct TexturedBatch {
 /// GPU-resident form of `unreal::VisualScene`, built once when the textured
 /// view is enabled (or a new project loads while it's already enabled).
 struct TexturedScene {
+    /// Estimated GPU payload, excluding driver overhead and transient staging.
+    resident_bytes: u64,
     batches: Vec<TexturedBatch>,
-    pipelines: Vec<wgpu::RenderPipeline>,
+    pipelines: Vec<(TexturedPipelineKey, wgpu::RenderPipeline)>,
     visible_order: Vec<usize>,
     view_projection: Option<[[f32; 4]; 4]>,
     opaque_order: Vec<usize>,
@@ -1846,6 +1915,13 @@ struct TexturedScene {
 }
 
 impl TexturedScene {
+    fn rebuild_pipelines(&mut self, device: &wgpu::Device, resources: &TexturedPipelineResources) {
+        // Keep the indices referenced by all batches, including currently hidden ones.
+        for (key, pipeline) in &mut self.pipelines {
+            *pipeline = create_textured_pipeline(device, resources, *key);
+        }
+    }
+
     fn update_view(&mut self, matrix: &[[f32; 4]; 4], forward: [f32; 3]) {
         if self.view_projection == Some(*matrix) && self.sort_direction == Some(forward) {
             return;
@@ -1884,7 +1960,8 @@ impl TexturedScene {
         for index in &self.visible_order {
             let batch = &self.batches[*index];
             if pipeline != Some(batch.pipeline) {
-                pass.set_pipeline(&self.pipelines[batch.pipeline]);
+                let (_, variant) = &self.pipelines[batch.pipeline];
+                pass.set_pipeline(variant);
                 pipeline = Some(batch.pipeline);
             }
             if material.is_none_or(|previous| !Arc::ptr_eq(previous, &batch.material)) {
@@ -2051,6 +2128,7 @@ fn create_camera_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct Camera {
     position: [f32; 3],
     yaw: f32,
@@ -2183,218 +2261,161 @@ fn elevate_camera(camera: &mut Camera, delta_y: f64) {
     camera.position[1] -= delta_y as f32 * camera.speed * MOUSE_ELEVATION_SENSITIVITY;
 }
 
-fn create_pipelines(
-    device: &wgpu::Device,
-    camera_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> (
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("preview-shader"),
-        source: wgpu::ShaderSource::Wgsl(PREVIEW_SHADER.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("preview-pipeline-layout"),
-        bind_group_layouts: &[camera_layout],
-        push_constant_ranges: &[],
-    });
-    let make_pipeline = |label, topology, cull_mode| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[Vertex::layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: msaa_state(),
-            multiview: None,
-        })
-    };
-    (
-        make_pipeline(
-            "preview-triangles-cull",
-            wgpu::PrimitiveTopology::TriangleList,
-            Some(wgpu::Face::Back),
-        ),
-        make_pipeline(
-            "preview-triangles-no-cull",
-            wgpu::PrimitiveTopology::TriangleList,
-            None,
-        ),
-        make_pipeline("preview-lines", wgpu::PrimitiveTopology::LineList, None),
-    )
+struct PreviewPipelines {
+    triangle: wgpu::RenderPipeline,
+    triangle_no_cull: wgpu::RenderPipeline,
+    line: wgpu::RenderPipeline,
+    geodata_overlay: wgpu::RenderPipeline,
+    geodata_line: wgpu::RenderPipeline,
+    nswe_icon: wgpu::RenderPipeline,
 }
 
-fn create_geodata_pipelines(
-    device: &wgpu::Device,
-    camera_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> (
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("geodata-preview-shader"),
-        source: wgpu::ShaderSource::Wgsl(GEODATA_SHADER.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("geodata-preview-pipeline-layout"),
-        bind_group_layouts: &[camera_layout],
-        push_constant_ranges: &[],
-    });
-    let make_pipeline = |label, topology, cull_mode| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[QuadVertex::layout(), GeodataInstance::layout()],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_main",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                // A multilayer block can contain floors, ceilings and
-                // platforms in the same X/Z column.  Blending every one of
-                // them makes the preview look broken, particularly on maps
-                // with dense architecture such as 22_23_Classic.  Writing
-                // depth makes the GPU retain only the surface facing the
-                // camera, exactly as it already does for the collision mesh.
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: msaa_state(),
-            multiview: None,
-        })
-    };
-    (
-        make_pipeline(
-            "geodata-preview-cull",
-            wgpu::PrimitiveTopology::TriangleList,
-            Some(wgpu::Face::Back),
-        ),
-        make_pipeline(
-            "geodata-preview-no-cull",
-            wgpu::PrimitiveTopology::TriangleList,
-            None,
-        ),
-        make_pipeline(
-            "geodata-preview-lines",
-            wgpu::PrimitiveTopology::LineList,
-            None,
-        ),
-    )
+/// Shader modules and layouts outlive the sample-count-specific pipelines.
+struct PreviewPipelineResources {
+    collision: wgpu::ShaderModule,
+    geodata: wgpu::ShaderModule,
+    icons: wgpu::ShaderModule,
+    mesh_layout: wgpu::PipelineLayout,
+    icon_layout: wgpu::PipelineLayout,
 }
 
-/// Editor-only L2J overlay. Selected cells use a different instance colour in
-/// this same pipeline, so no competing surface or depth offset is required.
-fn create_geodata_overlay_pipeline(
-    device: &wgpu::Device,
-    camera_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("geodata-editor-overlay"),
-        source: wgpu::ShaderSource::Wgsl(GEODATA_SHADER.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("geodata-editor-overlay"),
-        bind_group_layouts: &[camera_layout],
-        push_constant_ranges: &[],
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("geodata-editor-overlay"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: "vs_main",
-            buffers: &[QuadVertex::layout(), GeodataInstance::layout()],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: "fs_main",
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            unclipped_depth: false,
-            conservative: false,
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: msaa_state(),
-        multiview: None,
-    })
+impl PreviewPipelineResources {
+    fn new(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        atlas_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let shader = |label, source: &'static str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        };
+        Self {
+            collision: shader("preview-shader", PREVIEW_SHADER),
+            geodata: shader("geodata-preview-shader", GEODATA_SHADER),
+            icons: shader("editor-nswe-icon-shader", NSWE_ICON_SHADER),
+            mesh_layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("preview-pipeline-layout"),
+                bind_group_layouts: &[camera_layout],
+                push_constant_ranges: &[],
+            }),
+            icon_layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("editor-nswe-icon-pipeline-layout"),
+                bind_group_layouts: &[camera_layout, atlas_layout],
+                push_constant_ranges: &[],
+            }),
+        }
+    }
+
+    fn compile(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> PreviewPipelines {
+        let make = |label,
+                    layout: &wgpu::PipelineLayout,
+                    module: &wgpu::ShaderModule,
+                    buffers: &[wgpu::VertexBufferLayout<'_>],
+                    topology,
+                    cull_mode,
+                    depth_write_enabled,
+                    depth_compare| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: "vs_main",
+                    buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: "fs_main",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled,
+                    depth_compare,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa_state(samples),
+                multiview: None,
+            })
+        };
+        let collision = |label, topology, cull_mode| {
+            make(
+                label,
+                &self.mesh_layout,
+                &self.collision,
+                &[Vertex::layout()],
+                topology,
+                cull_mode,
+                true,
+                wgpu::CompareFunction::Less,
+            )
+        };
+        let geodata = |label, topology| {
+            make(
+                label,
+                &self.mesh_layout,
+                &self.geodata,
+                &[QuadVertex::layout(), GeodataInstance::layout()],
+                topology,
+                None,
+                // Retain the nearest surface in multilayer blocks.
+                true,
+                wgpu::CompareFunction::LessEqual,
+            )
+        };
+        PreviewPipelines {
+            triangle: collision(
+                "preview-triangles-cull",
+                wgpu::PrimitiveTopology::TriangleList,
+                Some(wgpu::Face::Back),
+            ),
+            triangle_no_cull: collision(
+                "preview-triangles-no-cull",
+                wgpu::PrimitiveTopology::TriangleList,
+                None,
+            ),
+            line: collision("preview-lines", wgpu::PrimitiveTopology::LineList, None),
+            geodata_overlay: geodata(
+                "geodata-editor-overlay",
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
+            geodata_line: geodata("geodata-preview-lines", wgpu::PrimitiveTopology::LineList),
+            nswe_icon: make(
+                "editor-nswe-icon-pipeline",
+                &self.icon_layout,
+                &self.icons,
+                &[QuadVertex::layout(), NsweIconInstance::layout()],
+                wgpu::PrimitiveTopology::TriangleList,
+                None,
+                // Glyphs obey the cell's depth without hiding other glyphs.
+                false,
+                wgpu::CompareFunction::LessEqual,
+            ),
+        }
+    }
 }
 
 fn create_nswe_icon_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    camera_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
+) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
     const ICON_SIDE: u32 = 256;
     const ATLAS_SIDE: u32 = ICON_SIDE * 4;
     let pixels = nswe_icon_atlas();
@@ -2477,54 +2498,7 @@ fn create_nswe_icon_resources(
             },
         ],
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("editor-nswe-icon-shader"),
-        source: wgpu::ShaderSource::Wgsl(NSWE_ICON_SHADER.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("editor-nswe-icon-pipeline-layout"),
-        bind_group_layouts: &[camera_layout, &atlas_layout],
-        push_constant_ranges: &[],
-    });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("editor-nswe-icon-pipeline"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: "vs_main",
-            buffers: &[QuadVertex::layout(), NsweIconInstance::layout()],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: "fs_main",
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            unclipped_depth: false,
-            conservative: false,
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: false,
-            // Status glyphs must obey the same surface depth as their cell;
-            // otherwise icons from floors below leak through a platform.
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: msaa_state(),
-        multiview: None,
-    });
-    (pipeline, bind_group)
+    (atlas_layout, bind_group)
 }
 
 /// Bind group layout shared by every material texture in the textured
@@ -2799,12 +2773,12 @@ impl From<VisualMaterialState> for TexturedPipelineKey {
     }
 }
 
-/// Shared immutable shader/layout; scene-specific variants compile on the
-/// loader worker, never during drawing or before they are actually needed.
+/// The loader and runtime MSAA changes compile variants from the same program.
 struct TexturedPipelineResources {
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
+    samples: u32,
 }
 
 impl TexturedPipelineResources {
@@ -2813,6 +2787,7 @@ impl TexturedPipelineResources {
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
+        samples: u32,
     ) -> Self {
         Self {
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2825,6 +2800,7 @@ impl TexturedPipelineResources {
                 push_constant_ranges: &[],
             }),
             format,
+            samples,
         }
     }
 }
@@ -2895,7 +2871,7 @@ fn create_textured_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: msaa_state(),
+        multisample: msaa_state(resources.samples),
         multiview: None,
     })
 }
@@ -2920,58 +2896,76 @@ fn nswe_icon_atlas() -> Vec<u8> {
 
 /// Multisample state shared by every pipeline drawing into the preview's
 /// render pass. All of them must agree with the attachments' sample count.
-fn msaa_state() -> wgpu::MultisampleState {
+fn msaa_state(count: u32) -> wgpu::MultisampleState {
     wgpu::MultisampleState {
-        count: MSAA_SAMPLE_COUNT,
+        count,
         ..Default::default()
     }
 }
 
-fn create_depth_view(
-    device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
-) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview-depth"),
-            size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLE_COUNT,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+struct RenderTargets {
+    depth: wgpu::TextureView,
+    msaa: Option<wgpu::TextureView>,
 }
 
-/// Offscreen multisampled colour target. The pass renders here and resolves
-/// into the swapchain texture, which is what removes the stair-stepping on
-/// mesh silhouettes and on the geodata cell quads.
-fn create_msaa_view(
-    device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
-) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview-msaa-color"),
-            size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLE_COUNT,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+impl RenderTargets {
+    fn new(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, samples: u32) -> Self {
+        let attachment = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: config.width,
+                        height: config.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        Self {
+            depth: attachment("preview-depth", DEPTH_FORMAT),
+            msaa: (samples > 1).then(|| attachment("preview-msaa-color", config.format)),
+        }
+    }
+
+    fn begin_pass<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        target: &'a wgpu::TextureView,
+    ) -> wgpu::RenderPass<'a> {
+        // At 1x the surface itself is the color attachment and must be stored.
+        let (view, resolve_target, store) = match &self.msaa {
+            Some(color) => (color, Some(target), wgpu::StoreOp::Discard),
+            None => (target, None, wgpu::StoreOp::Store),
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("editor-render-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
         })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+    }
 }
 
 fn map_origin(bounds: Box3) -> Vec3 {
@@ -3418,6 +3412,65 @@ mod tests {
     }
 
     #[test]
+    fn msaa_requires_matching_attachments_resolve_and_device_features() {
+        let native = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let x2 = wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X2;
+        let x4 = wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4;
+        let resolve = wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE;
+        let color = x2 | x4 | resolve;
+        let depth = x2 | x4;
+        let both = SampleSupport::from_flags(native, color, depth);
+        assert!(both.supports(2) && both.supports(4));
+        assert!(both.required_features().contains(native));
+        assert!(!both.supports(8));
+        for support in [
+            SampleSupport::from_flags(wgpu::Features::empty(), color, depth),
+            SampleSupport::from_flags(native, x4 | resolve, depth),
+            SampleSupport::from_flags(native, color, x4),
+        ] {
+            assert!(!support.supports(2));
+            assert!(support.supports(4));
+            assert!(support.required_features().is_empty());
+        }
+        let no_resolve = SampleSupport::from_flags(native, x2 | x4, depth);
+        assert!(no_resolve.supports(1));
+        assert!(!no_resolve.supports(2) && !no_resolve.supports(4));
+        assert_eq!(no_resolve.default_samples(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn msaa_switches_coverage_on_the_same_textured_scene() {
+        let mut triangle = material_triangle([255; 4], 0.5, Default::default(), None);
+        triangle.vertices[1].0.x = 0.75;
+        triangle.vertices[2].0.y = 0.0;
+        let camera = CameraUniform::new(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            [0.0, 1000.0, 0.0],
+        );
+        let (_, frames) = render_visual_frames(
+            &[VisualScene {
+                batches: vec![triangle],
+            }],
+            &[(camera, 1), (camera, 2), (camera, 4), (camera, 1)],
+        )
+        .expect("GPU adapter");
+        // The lit interior is bright; only resolved edge pixels are intermediate.
+        for (index, pixels) in frames.iter().enumerate() {
+            let mut red = pixels.iter().step_by(4).copied();
+            assert!(red.clone().any(|value| value > 200));
+            assert!(red.clone().any(|value| value == 0));
+            let partial = red.any(|value| (1..200).contains(&value));
+            assert_eq!(partial, index != 0 && index + 1 != frames.len());
+        }
+    }
+
+    #[test]
     #[ignore = "requires a working GPU adapter"]
     fn opaque_material_keeps_pixels_with_specular_alpha() {
         let opaque = render_textured_pixel([190, 150, 110, 255]).expect("GPU adapter");
@@ -3451,7 +3504,7 @@ mod tests {
             &[VisualScene {
                 batches: vec![triangle],
             }],
-            &[camera, shifted],
+            &[(camera, DEFAULT_SAMPLES), (shifted, DEFAULT_SAMPLES)],
         )
         .expect("GPU adapter");
         let left = ((side / 2 * side + side / 4) * 4) as usize;
@@ -3522,34 +3575,40 @@ mod tests {
             ],
             camera_position,
         );
-        let (side, mut frames) = render_visual_frames(scenes, &[camera])?;
+        let (side, mut frames) = render_visual_frames(scenes, &[(camera, DEFAULT_SAMPLES)])?;
         Some((side, frames.pop()?))
     }
 
     fn render_visual_frames(
         scenes: &[VisualScene],
-        cameras: &[CameraUniform],
+        requests: &[(CameraUniform, u32)],
     ) -> Option<(u32, Vec<Vec<u8>>)> {
         const SIDE: u32 = 64;
 
         let instance = wgpu::Instance::default();
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let support = SampleSupport::for_adapter(&adapter, format);
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("shading-test-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: support.required_features(),
                 required_limits: wgpu::Limits::default(),
             },
             None,
         ))
         .ok()?;
 
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut requests = requests
+            .iter()
+            .filter(|(_, count)| support.supports(*count))
+            .peekable();
+        let (initial_camera, samples) = *requests.peek()?;
         let camera_layout = create_camera_layout(&device);
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytemuck::bytes_of(cameras.first()?),
+            contents: bytemuck::bytes_of(initial_camera),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3562,8 +3621,13 @@ mod tests {
         });
 
         let material_layout = create_material_texture_layout(&device);
-        let resources =
-            TexturedPipelineResources::new(&device, &camera_layout, &material_layout, format);
+        let mut resources = TexturedPipelineResources::new(
+            &device,
+            &camera_layout,
+            &material_layout,
+            format,
+            *samples,
+        );
         let mut scenes: Vec<_> = scenes
             .iter()
             .map(|scene| {
@@ -3591,8 +3655,7 @@ mod tests {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        let depth_view = create_depth_view(&device, &config);
-        let msaa_view = create_msaa_view(&device, &config);
+        let mut targets = RenderTargets::new(&device, &config, resources.samples);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -3615,9 +3678,16 @@ mod tests {
             mapped_at_creation: false,
         });
 
-        // Scene construction happens once; camera and visibility remain live.
-        let mut frames = Vec::with_capacity(cameras.len());
-        for camera in cameras {
+        // Keep the same target, geometry and materials across MSAA changes.
+        let mut frames = Vec::new();
+        for (camera, count) in requests {
+            if resources.samples != *count {
+                resources.samples = *count;
+                targets = RenderTargets::new(&device, &config, *count);
+                for scene in &mut scenes {
+                    scene.rebuild_pipelines(&device, &resources);
+                }
+            }
             queue.write_buffer(&camera_buffer, 0, bytemuck::bytes_of(camera));
             for scene in &mut scenes {
                 scene.update_view(&camera.view_projection, [0.0, 0.0, 1.0]);
@@ -3625,27 +3695,7 @@ mod tests {
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &msaa_view,
-                        resolve_target: Some(&target_view),
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Discard,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
+                let mut pass = targets.begin_pass(&mut encoder, &target_view);
                 for scene in &scenes {
                     scene.draw(&mut pass, &camera_bind_group);
                 }
@@ -3748,6 +3798,7 @@ mod tests {
         .expect("create device");
 
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let samples = SampleSupport::for_adapter(&adapter, format).default_samples();
         let camera_layout = create_camera_layout(&device);
 
         let mut camera = Camera::for_bounds(source_map.bounds);
@@ -3779,8 +3830,13 @@ mod tests {
         });
 
         let material_layout = create_material_texture_layout(&device);
-        let resources =
-            TexturedPipelineResources::new(&device, &camera_layout, &material_layout, format);
+        let resources = TexturedPipelineResources::new(
+            &device,
+            &camera_layout,
+            &material_layout,
+            format,
+            samples,
+        );
         let mut textured = TexturedScene::new(
             &device,
             &queue,
@@ -3813,8 +3869,7 @@ mod tests {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        let depth_view = create_depth_view(&device, &config);
-        let msaa_view = create_msaa_view(&device, &config);
+        let targets = RenderTargets::new(&device, &config, resources.samples);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -3839,27 +3894,7 @@ mod tests {
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &msaa_view,
-                    resolve_target: Some(&target_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut pass = targets.begin_pass(&mut encoder, &target_view);
             textured.draw(&mut pass, &camera_bind_group);
         }
         encoder.copy_texture_to_buffer(

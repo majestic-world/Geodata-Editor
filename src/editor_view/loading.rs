@@ -144,6 +144,7 @@ impl LoadingState {
         &self,
         document: &Document,
         theme: editor::EditorTheme,
+        rendering: editor::RenderPreferences,
     ) -> Option<EditorMemory> {
         let active = self.active.as_ref()?;
         Some(EditorMemory {
@@ -151,6 +152,7 @@ impl LoadingState {
             geodata_path: document.original_path()?.display().to_string(),
             map_type: active.map_type,
             theme,
+            rendering,
         })
     }
     pub(super) fn is_busy(&self) -> bool {
@@ -233,7 +235,7 @@ impl EditorView {
         if self.loading.is_busy() || self.textured_scene.is_some() {
             return;
         }
-        if !self.session.loaded || !self.session.loaded {
+        if !self.session.loaded {
             self.session.ui.status =
                 "Carregue um projeto antes de ativar a visualização texturizada.".into();
             self.session.ui.filters.textured_view = false;
@@ -289,6 +291,7 @@ impl EditorView {
                 self.session.ui.pending_flavour = None;
                 self.session.loaded = true;
                 self.preview.camera.reset(self.preview.source_map.bounds);
+                self.frames = Default::default();
                 self.session.ui.status = project.status;
                 self.session.project_error = None;
                 if let Err(error) = self.persist_memory() {
@@ -321,8 +324,9 @@ impl EditorView {
             }
             Completion::Visual(Ok(visual)) => {
                 self.textured_scene = Some(visual.scene);
-                // Do not turn the toggle back on if it was disabled while the
-                // job ran: the result remains cached for the next activation.
+                if self.session.ui.filters.textured_view {
+                    self.frames.invalidate();
+                }
                 self.session.ui.status = format!(
                     "Visualização texturizada carregada: {} lote(s).",
                     visual.batch_count
@@ -338,6 +342,23 @@ impl EditorView {
                 }
                 self.session.ui.status = error;
             }
+        }
+        // The user can disable textures or lower the budget during a job.
+        self.trim_texture_cache();
+    }
+
+    pub(super) fn trim_texture_cache(&mut self) {
+        if let Some(scene) = &self.textured_scene
+            && !retain_scene(
+                self.session.ui.filters.textured_view,
+                self.rendering.cache_mib,
+                scene.resident_bytes,
+            )
+        {
+            self.textured_scene = None;
+            // A budget change need not draw another frame. Reclaim completed
+            // GPU resources now instead of waiting for the next submission.
+            self.preview.device.poll(wgpu::Maintain::Poll);
         }
     }
 
@@ -483,16 +504,23 @@ fn reserve_upload_bytes(pending: &Cell<u64>, bytes: u64, flush: impl FnOnce()) {
     pending.set(current + bytes);
 }
 
-fn material_texture_upload_bytes(mut width: u32, mut height: u32) -> u64 {
-    let mut bytes = 0;
+fn retain_scene(active: bool, cache_mib: u32, bytes: u64) -> bool {
+    active || (cache_mib != 0 && bytes <= u64::from(cache_mib) * 1024 * 1024)
+}
+
+/// Return (staging, resident) in bytes for the whole RGBA mip chain.
+fn material_texture_bytes(mut width: u32, mut height: u32) -> (u64, u64) {
+    let mut staging = 0;
+    let mut resident = 0;
     loop {
         // write_texture pads staging rows to the backend's copy pitch. Use the
         // portable 256-byte alignment conservatively, including every small mip.
         let row_bytes = u64::from(width) * 4;
         let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        bytes += row_bytes.div_ceil(alignment) * alignment * u64::from(height);
+        staging += row_bytes.div_ceil(alignment) * alignment * u64::from(height);
+        resident += row_bytes * u64::from(height);
         if width == 1 && height == 1 {
-            return bytes;
+            return (staging, resident);
         }
         width = (width / 2).max(1);
         height = (height / 2).max(1);
@@ -509,6 +537,7 @@ impl TexturedScene {
         origin: Vec3,
     ) -> Self {
         let pending_upload_bytes = Cell::new(0);
+        let mut texture_bytes = 0;
         let mut textures = HashMap::new();
         let sampler = create_material_sampler(device);
         let texture_key = |texture: Option<&VisualTexture>| {
@@ -520,17 +549,18 @@ impl TexturedScene {
                     .map_or((1, 1, FALLBACK_MATERIAL_RGBA.as_slice()), |texture| {
                         (texture.width, texture.height, texture.rgba.as_ref())
                     });
-                reserve_upload_bytes(
-                    &pending_upload_bytes,
-                    material_texture_upload_bytes(width, height),
-                    || finish_upload_batch(device, queue),
-                );
+                let (staging, resident) = material_texture_bytes(width, height);
+                texture_bytes += resident;
+                reserve_upload_bytes(&pending_upload_bytes, staging, || {
+                    finish_upload_batch(device, queue)
+                });
                 Arc::new(create_material_texture(device, queue, width, height, rgba))
             }))
         };
         let mut materials = HashMap::new();
         let mut pipeline_indices = HashMap::new();
         let mut prepared = Self {
+            resident_bytes: 0,
             batches: Vec::with_capacity(scene.batches.len()),
             pipelines: Vec::new(),
             visible_order: Vec::with_capacity(scene.batches.len()),
@@ -547,9 +577,8 @@ impl TexturedScene {
             let pipeline_key = TexturedPipelineKey::from(state);
             let pipeline = *pipeline_indices.entry(pipeline_key).or_insert_with(|| {
                 let index = prepared.pipelines.len();
-                prepared
-                    .pipelines
-                    .push(create_textured_pipeline(device, resources, pipeline_key));
+                let variant = create_textured_pipeline(device, resources, pipeline_key);
+                prepared.pipelines.push((pipeline_key, variant));
                 index
             });
             let diffuse = batch
@@ -601,6 +630,7 @@ impl TexturedScene {
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let index_bytes = bytemuck::cast_slice(&batch.indices);
+            prepared.resident_bytes += (vertex_bytes.len() + index_bytes.len()) as u64;
             reserve_upload_bytes(&pending_upload_bytes, index_bytes.len() as u64, || {
                 finish_upload_batch(device, queue);
             });
@@ -619,6 +649,8 @@ impl TexturedScene {
                 bounds: [min, max],
             });
         }
+        prepared.resident_bytes +=
+            texture_bytes + (materials.len() * size_of::<super::MaterialUniform>()) as u64;
         finish_upload_batch(device, queue);
         prepared
     }
@@ -636,13 +668,14 @@ mod tests {
 
     use super::{
         ActiveJob, Completion, GpuContext, Job, LoadingState, ProjectOutcome, ProjectSettings,
-        UPLOAD_BATCH_BYTES, material_texture_upload_bytes, prepare_project, reserve_upload_bytes,
+        UPLOAD_BATCH_BYTES, material_texture_bytes, prepare_project, reserve_upload_bytes,
+        retain_scene,
     };
     use crate::{
         editor::{self, MapType},
         editor_view::{
-            EditorUi, ProjectPicker, TexturedPipelineResources, ViewFilters, create_camera_layout,
-            create_material_texture_layout,
+            EditorUi, ProjectPicker, SampleSupport, TexturedPipelineResources, ViewFilters,
+            create_camera_layout, create_material_texture_layout,
         },
         l2j::Document,
     };
@@ -663,8 +696,21 @@ mod tests {
     fn texture_upload_budget_includes_small_and_non_square_mips() {
         // The fallback still needs one staging row; a 17x3 texture has mip
         // heights 3, 1, 1, 1, 1, all narrower than one portable copy pitch.
-        assert_eq!(material_texture_upload_bytes(1, 1), 256);
-        assert_eq!(material_texture_upload_bytes(17, 3), 7 * 256);
+        assert_eq!(material_texture_bytes(1, 1), (256, 4));
+        assert_eq!(
+            material_texture_bytes(17, 3),
+            (7 * 256, (51 + 8 + 4 + 2 + 1) * 4)
+        );
+    }
+
+    #[test]
+    fn cache_budget_applies_only_to_hidden_scenes() {
+        let limit = 256 * 1024 * 1024;
+        assert!(retain_scene(true, 0, limit));
+        assert!(retain_scene(true, 256, limit + 1));
+        assert!(retain_scene(false, 256, limit));
+        assert!(!retain_scene(false, 256, limit + 1));
+        assert!(!retain_scene(false, 0, 0));
     }
 
     fn wait_for_completion(state: &mut LoadingState) -> Completion {
@@ -751,11 +797,13 @@ mod tests {
         .expect("GPU device");
         let material_layout = Arc::new(create_material_texture_layout(&device));
         let camera_layout = create_camera_layout(&device);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let pipelines = Arc::new(TexturedPipelineResources::new(
             &device,
             &camera_layout,
             &material_layout,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
+            SampleSupport::for_adapter(&adapter, format).default_samples(),
         ));
         let device = Arc::new(device);
         let queue = Arc::new(queue);

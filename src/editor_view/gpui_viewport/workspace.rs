@@ -37,6 +37,7 @@ impl View {
         }
     }
     pub(super) fn toggle_display(&mut self, item: Display) {
+        self.frames.invalidate();
         let ui = &mut self.session.ui;
         match item {
             Display::Wire => self.preview.ui.wireframe ^= true,
@@ -275,6 +276,58 @@ impl Workspace {
                         })))
                 }),
             )
+            .child(self.section(view, "Desempenho", Icon::Compass, cx, |cx| {
+                let prefs = view.rendering;
+                column()
+                    .gap_2()
+                    .child(caption(p, "Limite do mapa · FPS"))
+                    .child(row().gap_1().children(
+                        [(30, "30"), (60, "60"), (120, "120"), (0, "Nativo")].map(
+                            |(fps, label)| {
+                                Button::new(format!("fps{fps}"), Command::FrameLimit(fps), label)
+                                    .style(toggle(prefs.fps == fps))
+                                    .draw(view, cx)
+                                    .flex_1()
+                            },
+                        ),
+                    ))
+                    .child(caption(p, "Suavização de bordas · MSAA"))
+                    .child(
+                        row().gap_1().children(
+                            [(1, "Desligada"), (2, "2×"), (4, "4×")]
+                                .into_iter()
+                                .filter(|&(n, _)| view.preview.supports_samples(n))
+                                .map(|(n, label)| {
+                                    Button::new(format!("msaa{n}"), Command::Samples(n), label)
+                                        .style(toggle(view.preview.samples == n))
+                                        .draw(view, cx)
+                                        .flex_1()
+                                }),
+                        ),
+                    )
+                    .child(caption(p, "Cache com texturas desligadas · MiB"))
+                    .child(row().gap_1().children(
+                        [(0, "Sem"), (256, "256"), (512, "512"), (1024, "1024")].map(
+                            |(mib, label)| {
+                                Button::new(format!("cache{mib}"), Command::CacheBudget(mib), label)
+                                    .style(toggle(prefs.cache_mib == mib))
+                                    .draw(view, cx)
+                                    .flex_1()
+                            },
+                        ),
+                    ))
+                    .when_some(view.textured_scene.as_ref(), |col, scene| {
+                        let state = if ui.filters.textured_view {
+                            "Cena ativa"
+                        } else {
+                            "Em cache"
+                        };
+                        col.child(caption(
+                            p,
+                            format!("{state} · ≈ {} MiB", scene.resident_bytes.div_ceil(1 << 20)),
+                        ))
+                    })
+            }))
     }
     pub(super) fn panel(&self, view: &View, width: f32, cx: &mut Context<Self>) -> Div {
         let p = Palette::from(view.session.ui.theme);

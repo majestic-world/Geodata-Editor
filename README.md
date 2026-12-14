@@ -81,12 +81,23 @@ make tests
 
 O carregamento do projeto e das texturas ocorre em segundo plano. A cena atual
 permanece visível até a substituição estar pronta; a edição fica bloqueada durante
-a troca de projeto. A primeira ativação de texturas prepara os materiais, e as
-ativações seguintes reutilizam a cena carregada.
-Os uploads são agrupados com um orçamento de 16 MiB de memória temporária,
-em vez de esperar a GPU após cada material. Lotes texturizados completamente
-fora do campo de visão não são enviados para desenho; isso não reduz os detalhes
-visíveis nem altera as texturas.
+a troca de projeto. A primeira ativação de **Texturas** prepara os materiais.
+Os uploads usam lotes de 16 MiB de memória temporária. O editor descarta do
+desenho lotes texturizados e grupos de blocos e ícones NSWE fora da câmera.
+
+Em **Visualização → Desempenho**, as preferências são salvas no perfil local:
+
+- **Limite do mapa**: 30, 60 (padrão), 120 FPS ou Nativo (sincronizado com a
+  tela). O limite vale para a navegação 3D, não para os controles nem para
+  edições. O mapa parado não é redesenhado a cada interação com a interface.
+  Minimizar suspende o desenho; perder o foco interrompe a navegação.
+- **MSAA**: desligado, 2× ou 4× (padrão quando suportado). Só aparecem as
+  opções compatíveis com a GPU. Aguarde o carregamento terminar para trocar.
+- **Cache com texturas desligadas**: sem cache, 256, 512 (padrão) ou 1024 MiB.
+  Ao desligar as texturas, o editor mantém a cena inteira se couber; caso
+  contrário, libera a cena e recarrega na próxima ativação. O tamanho mostrado
+  estima os dados da cena texturizada, não a VRAM total do processo. O limite
+  não reduz a qualidade nem restringe a memória da cena ativa.
 
 Para uso normal, execute `dist/GeodataEditor.exe`, gerado por `make build`.
 O executável de `target/debug` prioriza depuração e pode ser bem mais lento.

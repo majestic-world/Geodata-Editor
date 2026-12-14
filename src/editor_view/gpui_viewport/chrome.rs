@@ -21,6 +21,9 @@ pub(super) enum Command {
     Redo,
     Theme,
     Textures,
+    FrameLimit(u32),
+    Samples(u32),
+    CacheBudget(u32),
     Tab(Tab),
     Section(&'static str),
     Show(workspace::Display),
@@ -157,6 +160,7 @@ impl View {
             Command::Textures => {
                 self.session.loaded && (ready || self.session.ui.filters.textured_view)
             }
+            Command::Samples(n) => !self.loading.is_busy() && self.preview.supports_samples(n),
             Command::Home => ready,
             Command::Show(item) => ready && self.display_enabled(item),
             _ => true,
@@ -201,6 +205,7 @@ impl Workspace {
         let open_menu = self.overlay != Some(Overlay::Menu);
         self.show(None, cx);
         let Ok(view) = &mut self.view else { return };
+        let previous = view.rendering;
         match action {
             Command::Menu => self.overlay = open_menu.then_some(Overlay::Menu),
             Command::Help => self.overlay = Some(Overlay::Help),
@@ -251,6 +256,21 @@ impl Workspace {
                     view.session.ui.status = format!("Falha ao guardar o tema: {error}");
                 }
             }
+            Command::FrameLimit(fps) => {
+                view.rendering.fps = fps;
+                view.frames.reset_limit();
+            }
+            Command::Samples(n) => {
+                if n != view.preview.samples {
+                    view.set_samples(n);
+                    view.rendering.samples = view.preview.samples;
+                    view.frames.invalidate();
+                }
+            }
+            Command::CacheBudget(mib) => {
+                view.rendering.cache_mib = mib;
+                view.trim_texture_cache();
+            }
             Command::Home => view.preview.camera.reset(view.preview.source_map.bounds),
             Command::Tab(tab) => self.tab = tab,
             Command::Section(title) => {
@@ -263,8 +283,17 @@ impl Workspace {
                 view.session.ui.filters.textured_view = !view.session.ui.filters.textured_view;
                 if view.session.ui.filters.textured_view {
                     view.enable_textured_view();
+                } else {
+                    view.trim_texture_cache();
                 }
+                view.frames.invalidate();
             }
+        }
+        if let Ok(view) = &mut self.view
+            && view.rendering != previous
+            && let Err(error) = view.persist_memory()
+        {
+            view.session.ui.status = format!("Falha ao guardar o desempenho: {error}");
         }
         window.focus(&self.focus, cx);
         cx.notify();

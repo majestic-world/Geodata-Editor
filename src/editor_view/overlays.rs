@@ -10,7 +10,8 @@ use crate::{
 
 use super::{
     CpuGeodata, CpuNsweIcons, EditorOverlayOptions, EditorSelectionLookup, EditorUi, QuadVertex,
-    editor_geodata_instances_in_blocks, editor_nswe_icon_instances_in_blocks, map_origin,
+    ViewFrustum, editor_geodata_instances_in_blocks, editor_nswe_icon_instances_in_blocks,
+    map_origin,
 };
 
 const CHUNK_BLOCKS: usize = 16;
@@ -26,6 +27,7 @@ pub(super) struct OverlayMeshes {
     lines: wgpu::Buffer,
     chunks: Vec<ChunkMeshes>,
     updates: ChunkUpdates,
+    visibility: OverlayVisibility,
 }
 
 impl OverlayMeshes {
@@ -60,6 +62,7 @@ impl OverlayMeshes {
             }),
             chunks: (0..CHUNK_COUNT).map(|_| ChunkMeshes::default()).collect(),
             updates: ChunkUpdates::default(),
+            visibility: OverlayVisibility::new(),
         }
     }
 
@@ -73,8 +76,10 @@ impl OverlayMeshes {
     ) {
         let mut pending_bytes = 0;
         let chunks = &mut self.chunks;
+        let visibility = &mut self.visibility;
         self.updates
             .refresh(map, document, ui, |index, geodata, icons| {
+                visibility.replace(index, geodata.as_ref(), icons.as_ref());
                 let chunk = &mut chunks[index];
                 if let Some(mesh) = geodata {
                     pending_bytes += chunk.geodata.upload(
@@ -100,7 +105,11 @@ impl OverlayMeshes {
     }
 
     pub(super) fn needs_icons(&self, ui: &EditorUi) -> bool {
-        icons_visible(ui) && self.updates.icons_dirty.iter().any(|dirty| *dirty)
+        icons_visible(ui) && self.updates.icons_pending
+    }
+
+    pub(super) fn update_visibility(&mut self, matrix: &[[f32; 4]; 4]) {
+        self.visibility.update(matrix);
     }
 
     pub(super) fn draw_geodata<'a>(
@@ -121,8 +130,10 @@ impl OverlayMeshes {
             },
             wgpu::IndexFormat::Uint16,
         );
-        for chunk in &self.chunks {
-            chunk.geodata.draw(pass, if lines { 0..8 } else { 0..6 });
+        for &index in &self.visibility.geodata {
+            self.chunks[index]
+                .geodata
+                .draw(pass, if lines { 0..8 } else { 0..6 });
         }
     }
 
@@ -138,9 +149,81 @@ impl OverlayMeshes {
         pass.set_bind_group(1, atlas, &[]);
         pass.set_vertex_buffer(0, self.quad_vertices.slice(..));
         pass.set_index_buffer(self.triangles.slice(..), wgpu::IndexFormat::Uint16);
-        for chunk in &self.chunks {
-            chunk.icons.draw(pass, 0..6);
+        for &index in &self.visibility.icons {
+            self.chunks[index].icons.draw(pass, 0..6);
         }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChunkBounds {
+    geodata: Option<[[f32; 3]; 2]>,
+    icons: Option<[[f32; 3]; 2]>,
+}
+
+// Both vertex shaders expand a unit quad in XZ. Instance positions already
+// include the layer height and the pass-specific vertical offset.
+fn quad_bounds(quads: impl Iterator<Item = ([f32; 3], f32)>) -> Option<[[f32; 3]; 2]> {
+    quads
+        .map(|([x, y, z], scale)| [[x - scale, y, z - scale], [x + scale, y, z + scale]])
+        .reduce(|[min, max], [lo, hi]| {
+            [
+                std::array::from_fn(|axis| min[axis].min(lo[axis])),
+                std::array::from_fn(|axis| max[axis].max(hi[axis])),
+            ]
+        })
+}
+
+struct OverlayVisibility {
+    bounds: Vec<ChunkBounds>,
+    view_projection: Option<[[f32; 4]; 4]>,
+    geodata: Vec<usize>,
+    icons: Vec<usize>,
+}
+
+impl OverlayVisibility {
+    fn new() -> Self {
+        Self {
+            bounds: vec![ChunkBounds::default(); CHUNK_COUNT],
+            view_projection: None,
+            geodata: Vec::with_capacity(CHUNK_COUNT),
+            icons: Vec::with_capacity(CHUNK_COUNT),
+        }
+    }
+
+    fn replace(
+        &mut self,
+        index: usize,
+        geodata: Option<&CpuGeodata>,
+        icons: Option<&CpuNsweIcons>,
+    ) {
+        // An absent upload leaves the pass alone; an empty upload clears it.
+        let bounds = &mut self.bounds[index];
+        if let Some(mesh) = geodata {
+            bounds.geodata = quad_bounds(mesh.instances.iter().map(|i| (i.position, i.scale)));
+        }
+        if let Some(mesh) = icons {
+            bounds.icons = quad_bounds(mesh.instances.iter().map(|i| (i.position, i.scale)));
+        }
+        self.view_projection = None;
+    }
+
+    fn update(&mut self, matrix: &[[f32; 4]; 4]) {
+        if self.view_projection == Some(*matrix) {
+            return;
+        }
+        let frustum = ViewFrustum::new(matrix);
+        self.geodata.clear();
+        self.icons.clear();
+        for (index, bounds) in self.bounds.iter().enumerate() {
+            if bounds.geodata.is_some_and(|b| frustum.intersects(b)) {
+                self.geodata.push(index);
+            }
+            if bounds.icons.is_some_and(|b| frustum.intersects(b)) {
+                self.icons.push(index);
+            }
+        }
+        self.view_projection = Some(*matrix);
     }
 }
 
@@ -253,6 +336,7 @@ struct ChunkUpdates {
     snapshot: Option<OverlaySnapshot>,
     geodata_dirty: [bool; CHUNK_COUNT],
     icons_dirty: [bool; CHUNK_COUNT],
+    icons_pending: bool,
 }
 
 impl Default for ChunkUpdates {
@@ -261,6 +345,7 @@ impl Default for ChunkUpdates {
             snapshot: None,
             geodata_dirty: [true; CHUNK_COUNT],
             icons_dirty: [true; CHUNK_COUNT],
+            icons_pending: true,
         }
     }
 }
@@ -331,6 +416,7 @@ impl ChunkUpdates {
             .expect("initialized overlay snapshot");
         let origin = map_origin(map.bounds);
         let show_icons = icons_visible(ui);
+        self.icons_pending = false;
         for index in 0..CHUNK_COUNT {
             let (block_x, block_y) = chunk_blocks(index);
             let geodata = self.geodata_dirty[index].then(|| {
@@ -364,6 +450,7 @@ impl ChunkUpdates {
                 }
                 replace(index, geodata, icons);
             }
+            self.icons_pending |= self.icons_dirty[index];
         }
     }
 }
@@ -410,12 +497,98 @@ mod tests {
 
     use crate::{editor::EditorOptions, l2j::LayerAddress};
 
-    use super::super::{ViewFilters, welcome_source_map};
+    use super::super::{GeodataInstance, NsweIconInstance, ViewFilters, welcome_source_map};
     use super::{
         BLOCKS_PER_AXIS, CHUNK_COUNT, ChunkUpdates, CpuGeodata, CpuNsweIcons, Document, EditorUi,
-        OverlaySnapshot, SourceMap, editor_geodata_instances_in_blocks,
+        OverlaySnapshot, OverlayVisibility, SourceMap, editor_geodata_instances_in_blocks,
         editor_nswe_icon_instances_in_blocks, map_origin,
     };
+
+    const IDENTITY: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    #[test]
+    fn chunk_visibility_uses_quad_edges_and_each_pass_height() {
+        let mut visibility = OverlayVisibility::new();
+        let mut geodata = CpuGeodata {
+            instances: vec![GeodataInstance {
+                position: [0.0, 0.0, 0.5],
+                scale: 0.25,
+                color: [255; 4],
+            }],
+        };
+        let mut icons = CpuNsweIcons {
+            instances: vec![NsweIconInstance {
+                position: [0.0, 1.25, 0.5],
+                scale: 0.2,
+                mask: 0.0,
+            }],
+        };
+        visibility.replace(0, Some(&geodata), Some(&icons));
+        geodata.instances[0].position = [1.2, 0.0, 0.5]; // Left edge inside.
+        icons.instances[0].position = [0.0, 0.0, -0.1]; // Crosses near plane.
+        visibility.replace(1, Some(&geodata), Some(&icons));
+        geodata.instances[0].position = [1.5, 0.0, 0.5];
+        icons.instances[0].position = [0.0, 0.0, -0.5];
+        visibility.replace(2, Some(&geodata), Some(&icons));
+
+        visibility.update(&IDENTITY);
+        assert_eq!(visibility.geodata, [0, 1]);
+        assert_eq!(visibility.icons, [1]);
+
+        let mut shifted = IDENTITY;
+        shifted[3][0] = -1.5;
+        visibility.update(&shifted);
+        assert_eq!(visibility.geodata, [1, 2]);
+        assert!(visibility.icons.is_empty());
+    }
+
+    #[test]
+    fn dirty_chunks_recompute_visibility_with_a_stationary_camera() {
+        let mut visibility = OverlayVisibility::new();
+        let high = GeodataInstance {
+            position: [0.0, 5.0, 0.5],
+            scale: 0.25,
+            color: [255; 4],
+        };
+        let mut geodata = CpuGeodata {
+            instances: vec![high],
+        };
+        let icons = CpuNsweIcons {
+            instances: vec![NsweIconInstance {
+                position: [0.0, 0.0, 0.5],
+                scale: 0.2,
+                mask: 0.0,
+            }],
+        };
+        visibility.replace(17, Some(&geodata), Some(&icons));
+        visibility.update(&IDENTITY);
+        assert!(visibility.geodata.is_empty());
+        assert_eq!(visibility.icons, [17]);
+
+        geodata.instances.push(GeodataInstance {
+            position: [0.0, 0.0, 0.5],
+            ..high
+        });
+        visibility.replace(17, Some(&geodata), None);
+        visibility.update(&IDENTITY);
+        assert_eq!(visibility.geodata, [17]);
+        assert_eq!(visibility.icons, [17]);
+
+        visibility.replace(17, None, Some(&CpuNsweIcons::default()));
+        visibility.update(&IDENTITY);
+        assert_eq!(visibility.geodata, [17]);
+        assert!(visibility.icons.is_empty());
+
+        geodata.instances.pop();
+        visibility.replace(17, Some(&geodata), None);
+        visibility.update(&IDENTITY);
+        assert!(visibility.geodata.is_empty());
+    }
 
     struct CpuCache {
         updates: ChunkUpdates,
@@ -550,6 +723,7 @@ mod tests {
         let (geodata, icons) = cache.refresh(&map, &mut document, &ui);
         assert_eq!(geodata, [17]);
         assert!(icons.is_empty(), "hidden glyphs must not be generated");
+        assert!(cache.updates.icons_pending);
         cache.assert_matches_full(&map, &document, &ui);
 
         ui.filters.show_nswe_icons = true;
@@ -566,6 +740,7 @@ mod tests {
         let (geodata, icons) = cache.refresh(&map, &mut document, &ui);
         assert!(geodata.is_empty());
         assert_eq!(icons, [17]);
+        assert!(!cache.updates.icons_pending);
         cache.assert_matches_full(&map, &document, &ui);
 
         assert!(document.undo());

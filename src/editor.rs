@@ -121,6 +121,24 @@ pub fn geodata_region(path: &Path) -> Option<String> {
     (!region.is_empty()).then(|| region.to_owned())
 }
 
+/// Zero FPS follows the display. A zero cache budget releases the hidden scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderPreferences {
+    pub fps: u32,
+    pub samples: u32,
+    pub cache_mib: u32,
+}
+
+impl Default for RenderPreferences {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            samples: 4,
+            cache_mib: 512,
+        }
+    }
+}
+
 /// Values restored into the editor welcome screen. They are stored only in the
 /// local Windows user profile, not beside the executable or in the repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +147,7 @@ pub struct EditorMemory {
     pub geodata_path: String,
     pub map_type: MapType,
     pub theme: EditorTheme,
+    pub rendering: RenderPreferences,
 }
 
 const MEMORY_FILE: &str = "editor-history.ini";
@@ -162,11 +181,14 @@ fn memory_path() -> PathBuf {
 
 fn format_memory(memory: &EditorMemory) -> String {
     format!(
-        "version=4\nclient_root={}\ngeodata_path={}\nmap_type={}\ntheme={}\n",
+        "version=5\nclient_root={}\ngeodata_path={}\nmap_type={}\ntheme={}\nfps={}\nmsaa={}\ncache_mib={}\n",
         escape(&memory.client_root),
         escape(&memory.geodata_path),
         memory.map_type.key(),
         memory.theme.key(),
+        memory.rendering.fps,
+        memory.rendering.samples,
+        memory.rendering.cache_mib,
     )
 }
 
@@ -182,6 +204,21 @@ fn parse_memory(contents: &str) -> EditorMemory {
             "geodata_path" => memory.geodata_path = value,
             "map_type" => memory.map_type = MapType::parse(&value).unwrap_or_default(),
             "theme" => memory.theme = EditorTheme::parse(&value).unwrap_or_default(),
+            "fps" => {
+                if let Ok(fps @ (0 | 30 | 60 | 120)) = value.parse() {
+                    memory.rendering.fps = fps;
+                }
+            }
+            "msaa" => {
+                if let Ok(samples @ (1 | 2 | 4)) = value.parse() {
+                    memory.rendering.samples = samples;
+                }
+            }
+            "cache_mib" => {
+                if let Ok(mib @ (0 | 256 | 512 | 1024)) = value.parse() {
+                    memory.rendering.cache_mib = mib;
+                }
+            }
             _ => {}
         }
     }
@@ -373,12 +410,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_and_invalid_render_settings_preserve_the_profile() {
+        for input in [
+            "version=4\ntheme=light",
+            "theme=light\nfps=1\nmsaa=8\ncache_mib=-1",
+        ] {
+            let memory = parse_memory(input);
+            assert_eq!(memory.theme, EditorTheme::Light);
+            assert_eq!(
+                memory.rendering,
+                RenderPreferences {
+                    fps: 60,
+                    samples: 4,
+                    cache_mib: 512
+                }
+            );
+        }
+    }
+
+    #[test]
     fn memory_round_trip_preserves_windows_paths() {
         let memory = EditorMemory {
             client_root: r"C:\Lineage II\Client".into(),
             geodata_path: r"D:\Geodata\22_22.l2j".into(),
             map_type: MapType::Normal,
             theme: EditorTheme::Light,
+            rendering: RenderPreferences {
+                fps: 0,
+                samples: 1,
+                cache_mib: 256,
+            },
         };
         assert_eq!(parse_memory(&format_memory(&memory)), memory);
     }
