@@ -45,9 +45,16 @@ mod gpui_viewport;
 /// Opens the standalone editor over the map's collision context.
 pub fn run_editor(options: EditorOptions) -> Result<()> {
     #[cfg(all(windows, feature = "gpui-viewport"))]
-    if options.input.is_some() {
-        return gpui_viewport::run(options);
+    {
+        gpui_viewport::run(options)
     }
+    #[cfg(not(all(windows, feature = "gpui-viewport")))]
+    {
+        run_legacy(options)
+    }
+}
+
+fn run_legacy(options: EditorOptions) -> Result<()> {
     let memory = editor::load_memory();
     let open_requested = options.input.is_some();
     let source_map = welcome_source_map(&options);
@@ -615,6 +622,7 @@ struct EditorView<H = LegacyHost> {
     overlays: overlays::OverlayMeshes,
     loading: loading::LoadingState,
     pending_picker: Option<PendingPicker>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Cached GPU form of the textured visualization, built lazily the
     /// first time `ui.textured_view` is enabled for the current project.
     textured_scene: Option<TexturedScene>,
@@ -681,6 +689,25 @@ struct EditorUi {
     status: String,
 }
 
+impl EditorUi {
+    // Project preparation only needs visualization settings, never a potentially large selection.
+    fn for_new_project(&self) -> Self {
+        Self {
+            theme: self.theme,
+            visual_stride: self.visual_stride,
+            show_nswe_icons: self.show_nswe_icons,
+            textured_view: self.textured_view,
+            show_selected_layer_only: self.show_selected_layer_only,
+            show_all_open_cells: self.show_all_open_cells,
+            hide_fully_open_blocks: self.hide_fully_open_blocks,
+            hide_all_blocks: self.hide_all_blocks,
+            open_context_radius: self.open_context_radius,
+            selection_hidden: true,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum EditorAction {
     None,
@@ -694,7 +721,7 @@ enum EditorAction {
     RestoreBlock,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectPicker {
     Client,
     Geodata,
@@ -925,6 +952,7 @@ impl<H> EditorView<H> {
             overlays,
             loading: loading::LoadingState::default(),
             pending_picker: None,
+            wake: None,
             textured_scene: None,
         };
         if view.session.loaded {
@@ -2187,6 +2215,12 @@ impl<H> EditorView<H> {
     }
 
     fn persist_memory(&self) -> Result<()> {
+        if let Some(memory) = self
+            .loading
+            .active_memory(&self.session.document, self.session.ui.theme)
+        {
+            return editor::save_memory(&memory);
+        }
         editor::save_memory(&EditorMemory {
             client_root: self.session.ui.client_root.trim().to_owned(),
             geodata_path: self.session.ui.open_path.trim().to_owned(),
@@ -6030,6 +6064,55 @@ mod tests {
             editor_cell_color(Layer { height: 0, nswe: 0 }, true),
             [255, 235, 0, 255]
         );
+    }
+
+    #[test]
+    fn opening_keeps_the_form_on_cancel_and_requires_a_real_geodata_name() {
+        let mut session = EditorSession::new(
+            Document::blank(),
+            false,
+            EditorUi {
+                open_path: "22_22.l2j".into(),
+                client_root: "Client".into(),
+                ..Default::default()
+            },
+        );
+        assert!(session.begin_picker(ProjectPicker::Geodata));
+        assert!(!session.begin_picker(ProjectPicker::Client));
+        session.finish_picker(None);
+        assert_eq!(session.ui.open_path, "22_22.l2j");
+        assert_eq!(session.ui.client_root, "Client");
+        for (file, expected) in [
+            ("22_22.l2g", true),
+            ("22_22_conv.dat", true),
+            ("22_22.L2J", true),
+            ("22_22.dat", false),
+            ("22_22_conv.txt", false),
+            ("bad_name.l2j", false),
+        ] {
+            assert!(session.begin_picker(ProjectPicker::Geodata));
+            session.finish_picker(Some(PathBuf::from(file)));
+            assert_eq!(
+                session.map_package().as_deref(),
+                expected.then_some("22_22_Classic")
+            );
+        }
+        session.ui.pending_flavour = Some(PendingFlavour {
+            missing: "22_22_Classic".into(),
+            available: "22_22".into(),
+            available_type: MapType::Normal,
+        });
+        assert!(!session.begin_picker(ProjectPicker::Client));
+        assert!(!session.resolve_flavour(false));
+        assert_eq!(session.ui.map_type, MapType::Classic);
+        session.ui.pending_flavour = Some(PendingFlavour {
+            missing: "22_22_Classic".into(),
+            available: "22_22".into(),
+            available_type: MapType::Normal,
+        });
+        assert!(session.resolve_flavour(true));
+        assert_eq!(session.ui.map_type, MapType::Normal);
+        assert!(session.ui.pending_flavour.is_none());
     }
 
     #[test]

@@ -6,6 +6,8 @@ pub(super) struct EditorSession {
     pub(super) loaded: bool,
     pub(super) ui: EditorUi,
     pub(super) max_layer_count: usize,
+    pub(super) picker: Option<ProjectPicker>,
+    pub(super) invalid_field: Option<ProjectPicker>,
     pub(super) overlay_dirty: bool,
 }
 
@@ -17,6 +19,8 @@ impl EditorSession {
             loaded,
             ui,
             max_layer_count,
+            picker: None,
+            invalid_field: None,
             overlay_dirty: false,
         }
     }
@@ -218,9 +222,57 @@ impl EditorSession {
         }
     }
 
+    pub(super) fn begin_picker(&mut self, kind: ProjectPicker) -> bool {
+        if self.picker.is_some() || self.ui.pending_flavour.is_some() {
+            return false;
+        }
+        self.picker = Some(kind);
+        true
+    }
+
+    pub(super) fn finish_picker(&mut self, path: Option<PathBuf>) {
+        let (Some(kind), Some(path)) = (self.picker.take(), path) else {
+            return;
+        };
+        self.invalid_field = None;
+        let field = match kind {
+            ProjectPicker::Client => &mut self.ui.client_root,
+            ProjectPicker::Geodata => &mut self.ui.open_path,
+        };
+        *field = path.display().to_string();
+        self.ui.status = "Pronto para carregar o projeto.".into();
+    }
+
+    pub(super) fn resolve_flavour(&mut self, accept: bool) -> bool {
+        let Some(pending) = self.ui.pending_flavour.take() else {
+            return false;
+        };
+        if accept {
+            self.ui.map_type = pending.available_type;
+        } else {
+            self.ui.status = format!("Abertura de {} cancelada.", pending.missing);
+        }
+        accept
+    }
+
+    pub(super) fn region(&self) -> Option<String> {
+        let path = Path::new(self.ui.open_path.trim());
+        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        if ![".l2j", ".l2g", "_conv.dat"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        {
+            return None;
+        }
+        let region = editor::geodata_region(path)?;
+        let (x, y) = region.split_once('_')?;
+        let valid = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        (valid(x) && valid(y)).then_some(region)
+    }
+
     /// Unreal package that backs the selected geodata for the current map type.
     pub(super) fn map_package(&self) -> Option<String> {
-        editor::geodata_region(Path::new(self.ui.open_path.trim()))
+        self.region()
             .map(|region| self.ui.map_type.package_name(&region))
     }
 

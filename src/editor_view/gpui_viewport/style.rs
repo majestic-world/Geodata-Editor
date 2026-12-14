@@ -96,6 +96,9 @@ macro_rules! glyphs {
 }
 
 glyphs! {
+    File: "M5 2h9l5 5v15H5zM14 2v6h5M9 13h6M9 17h5",
+    More: "M5 12h.5m6.5 0h.5m6.5 0h.5",
+    Arrow: "M3 12h18m-7-7 7 7-7 7",
     Layers: "M2 7 12 2 22 7 12 12Z M2 12 12 17 22 12 M2 17 12 22 22 17",
     Down: "M6 9 12 15 18 9",
     Open: "M3 18V5h7l3 3h8v3M3 19l3-8h16l-3 8Z",

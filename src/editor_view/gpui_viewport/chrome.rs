@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use gpui::{Animation, AnimationExt, AnyElement, Div, SharedString, WindowControlArea};
 
+use super::super::ProjectPicker;
 use super::{style::*, *};
-use crate::editor::EditorTheme;
+use crate::editor::{EditorTheme, MapType};
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -11,6 +12,10 @@ pub(super) enum Command {
     Help,
     Dismiss,
     Open,
+    Load,
+    Pick(ProjectPicker),
+    Variant(MapType),
+    Accept,
     Save,
     Undo,
     Redo,
@@ -125,7 +130,11 @@ impl View {
             Command::Undo => ready && self.session.document.undo_label().is_some(),
             Command::Redo => ready && self.session.document.redo_label().is_some(),
             Command::Save => ready,
-            Command::Open => !self.loading.is_busy() && self.pending_picker.is_none(),
+            Command::Open | Command::Load | Command::Pick(_) | Command::Variant(_) => {
+                !self.loading.is_busy()
+                    && self.session.picker.is_none()
+                    && self.session.ui.pending_flavour.is_none()
+            }
             Command::Textures => ready,
             _ => true,
         }
@@ -173,8 +182,27 @@ impl Workspace {
             Command::Menu => self.overlay = open_menu.then_some(Overlay::Menu),
             Command::Help => self.overlay = Some(Overlay::Help),
             Command::Status => self.overlay = Some(Overlay::Status),
-            Command::Dismiss => {}
-            Command::Open => view.apply(EditorAction::OpenProject),
+            Command::Dismiss => {
+                view.session.resolve_flavour(false);
+            }
+            Command::Accept => {
+                if view.session.resolve_flavour(true) {
+                    view.open_project();
+                }
+            }
+            Command::Open => {
+                if view.session.loaded {
+                    self.project_panel = true;
+                } else {
+                    self.pick_path(ProjectPicker::Geodata, window, cx);
+                }
+            }
+            Command::Load => view.apply(EditorAction::OpenProject),
+            Command::Pick(kind) => self.pick_path(kind, window, cx),
+            Command::Variant(kind) => {
+                view.session.ui.map_type = kind;
+                view.session.invalid_field = None;
+            }
             Command::Save => {
                 view.apply(EditorAction::Save);
                 self.overlay = Some(Overlay::Status);
@@ -388,6 +416,7 @@ pub(super) fn popup(
             let (title,body)=match kind {
                 Overlay::Help=>("Controles do editor", "W A S D   Mover   ·   Q / E   Descer / subir   ·   Shift   Acelerar\nBotão direito   Girar   ·   Dois botões   Subir / descer\nRoda   Aproximar / afastar   ·   Home   Restaurar câmera\n\nClique   Pincel   ·   Shift + clique   Alternar célula\nShift + arraste   Retângulo   ·   Ctrl + cliques   Faixa\nEsc   Limpar seleção ou fechar painel\n\nCtrl + O   Abrir   ·   Ctrl + S   Salvar   ·   Ctrl + Z / Y   Histórico".to_string()),
                 Overlay::Status=>("Resultado da operação",view.session.ui.status.clone()),
+                Overlay::Flavour=>("Variante disponível",view.session.ui.status.clone()),
                 Overlay::Menu=>unreachable!(),
             };
             let w = 520.;
@@ -412,11 +441,29 @@ pub(super) fn popup(
                         .child(body),
                 )
                 .child(
-                    row().justify_end().child(
-                        Button::new("dismiss", Command::Dismiss, "Fechar")
+                    row()
+                        .justify_end()
+                        .gap_2()
+                        .when(kind == Overlay::Flavour, |b| {
+                            b.child(
+                                Button::new("accept", Command::Accept, "Usar variante disponível")
+                                    .style(Kind::Primary)
+                                    .draw(view, cx),
+                            )
+                        })
+                        .child(
+                            Button::new(
+                                "dismiss",
+                                Command::Dismiss,
+                                if kind == Overlay::Flavour {
+                                    "Cancelar"
+                                } else {
+                                    "Fechar"
+                                },
+                            )
                             .style(Kind::Secondary)
                             .draw(view, cx),
-                    ),
+                        ),
                 );
             ((width - w) / 2., (height - h) / 2., w, h, dialog)
         }

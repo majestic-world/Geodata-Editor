@@ -4,6 +4,7 @@ mod style;
 use chrome::{Button, Command, Kind};
 use style::{Icon, MONO, Palette, column, row};
 mod native;
+mod project;
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
@@ -69,11 +70,13 @@ enum Overlay {
     Menu,
     Help,
     Status,
+    Flavour,
 }
 
 type View = EditorView<native::Child>;
 struct Workspace {
     view: Result<View>,
+    project_panel: bool,
     tip: Option<(Point<Pixels>, gpui::SharedString)>,
     hover_task: Option<gpui::Task<()>>,
     focus: FocusHandle,
@@ -128,6 +131,7 @@ impl Workspace {
         Self {
             view,
             focus,
+            project_panel: false,
             overlay: None,
             tip: None,
             hover_task: None,
@@ -141,7 +145,7 @@ impl Workspace {
         window: &Window,
         tx: async_channel::Sender<()>,
     ) -> Result<EditorView<native::Child>> {
-        let (child, handle) = native::Child::attach(window, tx)?;
+        let (child, handle) = native::Child::attach(window, tx.clone())?;
         let instance = wgpu::Instance::default();
         let surface = instance
             .create_surface(handle)
@@ -153,6 +157,7 @@ impl Workspace {
             welcome_source_map(&options),
             None,
         ))?;
+        let direct = options.input.is_some();
         let mut view = EditorView::with_host(
             child,
             preview,
@@ -162,7 +167,12 @@ impl Workspace {
             options,
             editor::load_memory(),
         );
-        view.open_project();
+        view.wake = Some(std::sync::Arc::new(move || {
+            let _ = tx.try_send(());
+        }));
+        if direct {
+            view.open_project();
+        }
         Ok(view)
     }
 
@@ -193,7 +203,7 @@ impl Workspace {
             return;
         }
         if down && key == "escape" && self.overlay.is_some() {
-            self.show(None, cx);
+            self.execute(Command::Dismiss, window, cx);
             return;
         }
         if self.overlay.is_some() {
@@ -385,7 +395,16 @@ impl Render for Workspace {
             .text_size(px(13.))
             .line_height(px(20.))
             .track_focus(&self.focus);
+        let replacing = view.loading.is_project_loading();
         view.poll_loading();
+        if replacing && !view.loading.is_project_loading() {
+            if view.session.ui.pending_flavour.is_some() {
+                self.overlay = Some(Overlay::Flavour);
+            } else if view.session.invalid_field.is_none() {
+                self.project_panel = false;
+                view.preview.input = CameraInput::default();
+            }
+        }
         let preview = &mut view.preview;
         if let Some(look) = &self.look {
             let (x, y) = look.delta();
@@ -403,7 +422,7 @@ impl Render for Workspace {
             preview.input.pressed.remove(&KeyCode::ShiftLeft);
             preview.last_frame = Instant::now();
         }
-        if moving || self.look.is_some() || view.loading.is_busy() || view.probe.is_some() {
+        if moving || self.look.is_some() || view.probe.is_some() {
             window.request_animation_frame();
         }
         let pos = camera_location(preview.source_map.bounds, preview.camera.position);
@@ -459,44 +478,53 @@ impl Render for Workspace {
                 )
                 .size_full(),
             );
-        root.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            this.key(&event.keystroke.key, true, window, cx)
-        }))
-        .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
-            this.key(&event.keystroke.key, false, window, cx)
-        }))
-        .child(chrome::header(view, window, cx))
-        .child(
-            row().mx_3().gap_2().h(px(42.)).child(
-                Button::new("textures", Command::Textures, "Texturas")
-                    .icon(Icon::Cube)
-                    .style(if view.session.ui.textured_view {
-                        Kind::Selected
-                    } else {
-                        Kind::Secondary
-                    })
-                    .draw(view, cx),
-            ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(map)
-                .child(column().w(px(352.)).p_4().bg(p.panel).child(status)),
-        )
-        .child(
-            row()
-                .px_3()
-                .h(px(34.))
-                .justify_between()
-                .font_family(MONO)
-                .text_size(px(12.))
-                .child(info)
-                .child(Button::new("status", Command::Status, "Resultado").draw(view, cx)),
-        )
-        .when(self.overlay.is_some(), |b| {
+        let root = root
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.key(&event.keystroke.key, true, window, cx)
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                this.key(&event.keystroke.key, false, window, cx)
+            }))
+            .child(chrome::header(view, window, cx));
+        let root = if !view.session.loaded {
+            root.child(project::welcome(view, window, cx))
+        } else {
+            root.child(
+                row().mx_3().gap_2().h(px(42.)).child(
+                    Button::new("textures", Command::Textures, "Texturas")
+                        .icon(Icon::Cube)
+                        .style(if view.session.ui.textured_view {
+                            Kind::Selected
+                        } else {
+                            Kind::Secondary
+                        })
+                        .draw(view, cx),
+                ),
+            )
+            .child(
+                div().flex().flex_1().min_h_0().child(map).child(
+                    column()
+                        .w(px(352.))
+                        .p_4()
+                        .bg(p.panel)
+                        .when(self.project_panel, |b| {
+                            b.child(project::form(view, true, cx))
+                        })
+                        .child(status),
+                ),
+            )
+            .child(
+                row()
+                    .px_3()
+                    .h(px(34.))
+                    .justify_between()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .child(info)
+                    .child(Button::new("status", Command::Status, "Resultado").draw(view, cx)),
+            )
+        };
+        root.when(self.overlay.is_some(), |b| {
             b.child(div().absolute().size_full().occlude().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.execute(Command::Dismiss, window, cx)),

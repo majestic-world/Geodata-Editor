@@ -28,16 +28,31 @@ use crate::{
 
 /// One receiver owns the admission slot until its result is consumed. Repeated
 /// clicks cannot create additional workers, even after a worker has finished.
+struct Notify(Option<Arc<dyn Fn() + Send + Sync>>);
+impl Drop for Notify {
+    fn drop(&mut self) {
+        if let Some(wake) = &self.0 {
+            wake();
+        }
+    }
+}
+
 struct Job<T> {
     receiver: Receiver<T>,
 }
 
 impl<T: Send + 'static> Job<T> {
-    fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Result<Self, String> {
+    fn spawn(
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("editor-project-loader".into())
             .spawn(move || {
+                // Drop the sender first so even an unwinding worker wakes a ready receiver.
+                let _notify = Notify(wake);
+                let sender = sender;
                 let result = work();
                 // A closed window simply drops the prepared result here.
                 let _ = sender.send(result);
@@ -70,6 +85,7 @@ struct ProjectSettings {
 struct ActiveProject {
     client_root: PathBuf,
     package: String,
+    map_type: MapType,
     origin: Vec3,
 }
 
@@ -123,6 +139,19 @@ pub(super) struct LoadingState {
 }
 
 impl LoadingState {
+    pub(super) fn active_memory(
+        &self,
+        document: &Document,
+        theme: editor::EditorTheme,
+    ) -> Option<EditorMemory> {
+        let active = self.active.as_ref()?;
+        Some(EditorMemory {
+            client_root: active.client_root.display().to_string(),
+            geodata_path: document.original_path()?.display().to_string(),
+            map_type: active.map_type,
+            theme,
+        })
+    }
     pub(super) fn is_busy(&self) -> bool {
         self.job.is_some()
     }
@@ -143,33 +172,44 @@ impl LoadingState {
 
 impl<H> EditorView<H> {
     pub(super) fn open_project(&mut self) {
-        if self.loading.is_busy() || self.pending_picker.is_some() {
+        if self.loading.is_busy()
+            || self.pending_picker.is_some()
+            || self.session.picker.is_some()
+            || self.session.ui.pending_flavour.is_some()
+        {
             return;
         }
+        self.session.invalid_field = Some(super::ProjectPicker::Client);
         let client_text = self.session.ui.client_root.trim();
         if client_text.is_empty() {
             self.session.ui.status = "Informe a pasta raiz do cliente Lineage II.".into();
             return;
         }
+        if !std::path::Path::new(client_text).is_dir() {
+            self.session.ui.status = "Pasta de cliente inacessível.".into();
+            return;
+        }
+        self.session.invalid_field = Some(super::ProjectPicker::Geodata);
         let geodata_text = self.session.ui.open_path.trim();
         if geodata_text.is_empty() {
             self.session.ui.status = "Selecione a geodata que será editada.".into();
             return;
         }
         let path = PathBuf::from(geodata_text);
-        let Some(region) = editor::geodata_region(&path) else {
+        let Some(region) = self.session.region() else {
             self.session.ui.status = format!("Nome de geodata inválido: {}", path.display());
             return;
         };
+        self.session.invalid_field = None;
         let settings = ProjectSettings {
             client_root: PathBuf::from(client_text),
             path,
             region,
             map_type: self.session.ui.map_type,
-            ui: self.session.ui.clone(),
+            ui: self.session.ui.for_new_project(),
         };
         let gpu = self.loading_gpu_context();
-        match Job::spawn(move || prepare_project(settings, gpu)) {
+        match Job::spawn(self.wake.clone(), move || prepare_project(settings, gpu)) {
             Ok(job) => {
                 self.loading.job = Some(ActiveJob::Project(job));
                 self.session.ui.pending_flavour = None;
@@ -198,7 +238,7 @@ impl<H> EditorView<H> {
         let package = active.package.clone();
         let origin = active.origin;
         let gpu = self.loading_gpu_context();
-        match Job::spawn(move || {
+        match Job::spawn(self.wake.clone(), move || {
             // PackageLoader and all its Rc-backed textures stay on this thread.
             let loader = PackageLoader::new(client_root, 0, false);
             prepare_visual(&loader, &package, origin, &gpu)
@@ -231,9 +271,9 @@ impl<H> EditorView<H> {
                 self.package_count = project.package_count;
                 self.session.max_layer_count = project.max_layer_count;
                 self.session.ui.visible_layer = project.visible_layer;
-                self.session.ui.selected.layer = project.visible_layer;
+                self.session.ui.selected = Default::default();
                 self.session.ui.selection.clear();
-                self.session.ui.selection_hidden = false;
+                self.session.ui.selection_hidden = true;
                 self.session.ui.rectangle_start = None;
                 self.session.ui.line_start = None;
                 self.session.ui.pending_plain_selection = false;
@@ -242,6 +282,13 @@ impl<H> EditorView<H> {
                 self.session.loaded = true;
                 self.preview.camera.reset(self.preview.source_map.bounds);
                 self.session.ui.status = project.status;
+                self.session.invalid_field = None;
+                if let Err(error) = self.persist_memory() {
+                    self.session
+                        .ui
+                        .status
+                        .push_str(&format!(" Aviso: memória não salva: {error}"));
+                }
                 if project.visual_failed {
                     self.session.ui.textured_view = false;
                 }
@@ -261,7 +308,10 @@ impl<H> EditorView<H> {
                 self.session.ui.status = pending.question();
                 self.session.ui.pending_flavour = Some(pending);
             }
-            Completion::Project(ProjectOutcome::Error(error)) => self.session.ui.status = error,
+            Completion::Project(ProjectOutcome::Error(error)) => {
+                self.session.invalid_field = Some(super::ProjectPicker::Geodata);
+                self.session.ui.status = error;
+            }
             Completion::Visual(Ok(visual)) => {
                 self.textured_scene = Some(visual.scene);
                 // Do not turn the toggle back on if it was disabled while the
@@ -329,7 +379,7 @@ fn prepare_project(mut settings: ProjectSettings, gpu: GpuContext) -> ProjectOut
     settings.ui.visible_layer = settings.ui.visible_layer.min(max_layer_count - 1);
     settings.ui.selected.layer = settings.ui.visible_layer;
     settings.ui.selection.clear();
-    settings.ui.selection_hidden = false;
+    settings.ui.selection_hidden = true;
     settings.ui.rectangle_start = None;
     settings.ui.line_start = None;
     settings.ui.pending_plain_selection = false;
@@ -360,14 +410,6 @@ fn prepare_project(mut settings: ProjectSettings, gpu: GpuContext) -> ProjectOut
     } else {
         None
     };
-    if let Err(error) = editor::save_memory(&EditorMemory {
-        client_root: settings.client_root.to_string_lossy().into_owned(),
-        geodata_path: settings.path.to_string_lossy().into_owned(),
-        map_type: settings.map_type,
-        theme: settings.ui.theme,
-    }) {
-        status.push_str(&format!(" Aviso: memória não salva: {error}"));
-    }
     ProjectOutcome::Ready(Box::new(PreparedProject {
         document,
         source_map,
@@ -377,6 +419,7 @@ fn prepare_project(mut settings: ProjectSettings, gpu: GpuContext) -> ProjectOut
         active: ActiveProject {
             client_root: settings.client_root,
             package,
+            map_type: settings.map_type,
             origin,
         },
         max_layer_count,
@@ -629,7 +672,7 @@ mod tests {
     #[test]
     fn project_slot_stays_busy_until_its_failure_is_consumed() {
         let (release, gate) = mpsc::sync_channel(1);
-        let job = Job::spawn(move || {
+        let job = Job::spawn(None, move || {
             gate.recv().expect("release worker");
             ProjectOutcome::Error("Unreadable geodata".into())
         })
@@ -658,7 +701,7 @@ mod tests {
 
     #[test]
     fn worker_panic_releases_the_loading_slot() {
-        let job = Job::spawn(|| panic!("decode failed unexpectedly")).expect("spawn worker");
+        let job = Job::spawn(None, || panic!("decode failed unexpectedly")).expect("spawn worker");
         let mut state = LoadingState {
             job: Some(ActiveJob::Project(job)),
             active: None,
@@ -730,7 +773,7 @@ mod tests {
             let request = settings.clone();
             let gpu = gpu_context();
             state.job = Some(ActiveJob::Project(
-                Job::spawn(move || prepare_project(request, gpu)).expect("start real worker"),
+                Job::spawn(None, move || prepare_project(request, gpu)).expect("start real worker"),
             ));
             match wait_for_completion(&mut state) {
                 Completion::Project(ProjectOutcome::Ready(project)) => break project,
