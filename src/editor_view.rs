@@ -2253,7 +2253,7 @@ impl CameraInput {
 }
 
 fn rotate_camera(camera: &mut Camera, delta_x: f64, delta_y: f64) {
-    camera.yaw -= delta_x as f32 * MOUSE_LOOK_SENSITIVITY;
+    camera.yaw += delta_x as f32 * MOUSE_LOOK_SENSITIVITY;
     camera.pitch = (camera.pitch - delta_y as f32 * MOUSE_LOOK_SENSITIVITY).clamp(-1.52, 1.52);
 }
 
@@ -5098,7 +5098,7 @@ mod tests {
 
         rotate_camera(&mut camera, 100.0, -50.0);
 
-        assert!((camera.yaw + 0.2).abs() < f32::EPSILON);
+        assert!((camera.yaw - 0.2).abs() < f32::EPSILON);
         assert!((camera.pitch - 0.1).abs() < f32::EPSILON);
     }
     #[test]
@@ -5123,22 +5123,26 @@ mod tests {
     }
 
     #[test]
-    fn right_mouse_drag_still_rotates_the_camera() {
+    fn right_mouse_drag_turns_toward_the_horizontal_mouse_motion() {
         let input = CameraInput {
             right_pressed: true,
             ..Default::default()
         };
-        let mut camera = Camera {
+        // Looking down -Z, screen right is +X.
+        let start = Camera {
             position: [0.0, 25.0, 0.0],
-            yaw: 0.0,
-            pitch: 0.0,
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: -0.3,
             speed: 100.0,
         };
 
-        input.apply_mouse_motion(&mut camera, 100.0, -50.0);
+        for dx in [100.0, -100.0] {
+            let mut camera = start;
+            input.apply_mouse_motion(&mut camera, dx, 0.0);
 
-        assert_eq!(camera.position[1], 25.0);
-        assert!((camera.yaw + 0.2).abs() < f32::EPSILON);
-        assert!((camera.pitch - 0.1).abs() < f32::EPSILON);
+            assert_eq!(camera.forward()[0].signum(), dx.signum() as f32);
+            assert_eq!(camera.position, start.position);
+            assert_eq!(camera.pitch, start.pitch);
+        }
     }
 }
