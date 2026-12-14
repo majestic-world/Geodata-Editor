@@ -146,7 +146,7 @@ impl View {
                     && self.session.picker.is_none()
                     && self.session.ui.pending_flavour.is_none()
             }
-            Command::Step(Number::Height, _) | Command::Edit(_) | Command::Clear => {
+            Command::Step(Number::CellHeight, _) | Command::Edit(_) | Command::Clear => {
                 ready && !self.session.ui.selection_hidden
             }
             Command::Step(_, _)
@@ -154,7 +154,10 @@ impl View {
             | Command::Arrows
             | Command::Layer(_)
             | Command::Block => ready,
-            Command::Textures | Command::Home => ready,
+            Command::Textures => {
+                self.session.loaded && (ready || self.session.ui.filters.textured_view)
+            }
+            Command::Home => ready,
             Command::Show(item) => ready && self.display_enabled(item),
             _ => true,
         }
@@ -201,7 +204,9 @@ impl Workspace {
         match action {
             Command::Menu => self.overlay = open_menu.then_some(Overlay::Menu),
             Command::Help => self.overlay = Some(Overlay::Help),
-            Command::Status => self.overlay = Some(Overlay::Status),
+            Command::Status => {
+                self.overlay = Some(Overlay::Status(view.session.ui.status.clone().into()))
+            }
             Command::Dismiss => {
                 view.session.resolve_flavour(false);
             }
@@ -217,15 +222,15 @@ impl Workspace {
                     self.pick_path(ProjectPicker::Geodata, window, cx);
                 }
             }
-            Command::Load => view.apply(EditorAction::OpenProject),
+            Command::Load => view.open_project(),
             Command::Pick(kind) => self.pick_path(kind, window, cx),
             Command::Variant(kind) => {
                 view.session.ui.map_type = kind;
-                view.session.invalid_field = None;
+                view.session.project_error = None;
             }
             Command::Save => {
-                view.apply(EditorAction::Save);
-                self.overlay = Some(Overlay::Status);
+                view.session.apply(EditorAction::Save);
+                self.overlay = Some(Overlay::Status(view.session.ui.status.clone().into()));
             }
             Command::Layer(layer) => view.session.number(Number::Layer, layer as i32),
             Command::Step(field, step) => view
@@ -237,9 +242,9 @@ impl Workspace {
             }
             Command::Anchor(anchor) => view.session.ui.brush_anchor = anchor,
             Command::Clear => view.session.clear_active_selection(),
-            Command::Edit(edit) => view.apply(edit),
-            Command::Undo => view.apply(EditorAction::Undo),
-            Command::Redo => view.apply(EditorAction::Redo),
+            Command::Edit(edit) => view.session.apply(edit),
+            Command::Undo => view.session.apply(EditorAction::Undo),
+            Command::Redo => view.session.apply(EditorAction::Redo),
             Command::Theme => {
                 view.session.ui.theme = view.session.ui.theme.toggled();
                 if let Err(error) = view.persist_memory() {
@@ -255,8 +260,8 @@ impl Workspace {
             }
             Command::Show(item) => view.toggle_display(item),
             Command::Textures => {
-                view.session.ui.textured_view = !view.session.ui.textured_view;
-                if view.session.ui.textured_view {
+                view.session.ui.filters.textured_view = !view.session.ui.filters.textured_view;
+                if view.session.ui.filters.textured_view {
                     view.enable_textured_view();
                 }
             }
@@ -414,52 +419,95 @@ pub(super) fn popup(
     let p = Palette::from(view.session.ui.theme);
     let width = f32::from(window.viewport_size().width);
     let height = f32::from(window.viewport_size().height);
-    let (x, y, w, h, body) = match workspace.overlay {
+    let (x, y, w, h, body) = match workspace.overlay.as_ref() {
         Some(Overlay::Menu) => {
             let mut menu = column().p_2();
-            for (group, label, action, icon) in [
+            for (group, id, label, shortcut, action, icon) in [
                 (
                     "Projeto",
-                    "Abrir projeto      Ctrl+O",
+                    "menu-open",
+                    "Abrir projeto",
+                    "Ctrl+O",
                     Command::Open,
                     Icon::Open,
                 ),
                 (
+                    "",
+                    "menu-save",
+                    "Salvar",
+                    "Ctrl+S",
+                    Command::Save,
+                    Icon::Save,
+                ),
+                (
                     "Edição",
-                    "Desfazer              Ctrl+Z",
+                    "menu-undo",
+                    "Desfazer",
+                    "Ctrl+Z",
                     Command::Undo,
                     Icon::Undo,
                 ),
-                ("Visualização", "Texturas", Command::Textures, Icon::Cube),
-                ("Ajuda", "Controles do editor", Command::Help, Icon::Help),
+                (
+                    "",
+                    "menu-redo",
+                    "Refazer",
+                    "Ctrl+Y",
+                    Command::Redo,
+                    Icon::Redo,
+                ),
+                (
+                    "Visualização",
+                    "menu-textures",
+                    "Texturas",
+                    "",
+                    Command::Textures,
+                    Icon::Cube,
+                ),
+                (
+                    "Ajuda",
+                    "menu-help",
+                    "Controles do editor",
+                    "",
+                    Command::Help,
+                    Icon::Help,
+                ),
             ] {
-                menu = menu
-                    .child(
+                if !group.is_empty() {
+                    menu = menu.child(
                         div()
                             .px_3()
                             .pt_2()
                             .text_size(px(12.))
                             .text_color(p.muted)
                             .child(group),
-                    )
-                    .child(
-                        Button::new(group, action, label)
-                            .icon(icon)
-                            .draw(view, cx)
-                            .justify_start(),
                     );
+                }
+                menu = menu.child(
+                    Button::new(id, action, label)
+                        .icon(icon)
+                        .draw(view, cx)
+                        .justify_start()
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child(shortcut),
+                        ),
+                );
             }
-            (12., 48., 248., 278., menu)
+            (12., 48., 248., 336., menu)
         }
         Some(kind) => {
-            let (title,body)=match kind {
-                Overlay::Help=>("Controles do editor", "W A S D   Mover   ·   Q / E   Descer / subir   ·   Shift   Acelerar\nBotão direito   Girar   ·   Dois botões   Subir / descer\nRoda   Aproximar / afastar   ·   Home   Restaurar câmera\n\nClique   Pincel   ·   Shift + clique   Alternar célula\nShift + arraste   Retângulo   ·   Ctrl + cliques   Faixa\nEsc   Limpar seleção ou fechar painel\n\nCtrl + O   Abrir   ·   Ctrl + S   Salvar   ·   Ctrl + Z / Y   Histórico".to_string()),
-                Overlay::Status=>("Resultado da operação",view.session.ui.status.clone()),
-                Overlay::Flavour=>("Variante disponível",view.session.ui.status.clone()),
+            let (title,body):(&str, SharedString)=match kind {
+                Overlay::Help=>("Controles do editor", "W A S D   Mover   ·   Q / E   Descer / subir   ·   Shift   Acelerar\nBotão direito   Girar   ·   Dois botões   Subir / descer\nRoda   Aproximar / afastar   ·   Home   Restaurar câmera\n\nClique   Pincel   ·   Shift + clique   Alternar célula\nShift + arraste   Retângulo   ·   Ctrl + cliques   Faixa\nEsc   Limpar seleção ou fechar painel\n\nCtrl + O   Abrir   ·   Ctrl + S   Salvar   ·   Ctrl + Z / Y   Histórico".into()),
+                Overlay::Status(message)=>("Resultado da operação",message.clone()),
+                Overlay::Flavour=>("Variante disponível",view.session.ui.status.clone().into()),
                 Overlay::Menu=>unreachable!(),
             };
             let w = 520.;
-            let h = if kind == Overlay::Help { 366. } else { 262. };
+            let h = if *kind == Overlay::Help { 366. } else { 262. };
             let dialog = column()
                 .p_5()
                 .size_full()
@@ -484,7 +532,7 @@ pub(super) fn popup(
                     row()
                         .justify_end()
                         .gap_2()
-                        .when(kind == Overlay::Flavour, |b| {
+                        .when(*kind == Overlay::Flavour, |b| {
                             b.child(
                                 Button::new("accept", Command::Accept, "Usar variante disponível")
                                     .style(Kind::Primary)
@@ -495,7 +543,7 @@ pub(super) fn popup(
                             Button::new(
                                 "dismiss",
                                 Command::Dismiss,
-                                if kind == Overlay::Flavour {
+                                if *kind == Overlay::Flavour {
                                     "Cancelar"
                                 } else {
                                     "Fechar"

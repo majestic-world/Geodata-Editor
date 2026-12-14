@@ -323,7 +323,7 @@ struct EditorView {
     loading: loading::LoadingState,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Cached GPU form of the textured visualization, built lazily the
-    /// first time `ui.textured_view` is enabled for the current project.
+    /// first time `ui.filters.textured_view` is enabled for the current project.
     textured_scene: Option<TexturedScene>,
 }
 
@@ -369,6 +369,16 @@ struct EditorUi {
     brush_width: usize,
     brush_height: usize,
     brush_anchor: BrushAnchor,
+    filters: ViewFilters,
+    /// Waiting on the user to accept the other client flavour for the
+    /// selected region, drawn as an in-app prompt.
+    pending_flavour: Option<PendingFlavour>,
+    keyboard_height_adjust: bool,
+    status: String,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ViewFilters {
     visual_stride: usize,
     show_nswe_icons: bool,
     textured_view: bool,
@@ -378,36 +388,11 @@ struct EditorUi {
     /// Hides every geodata overlay so only the map itself is visible.
     /// Purely a draw-time filter, so toggling it never rebuilds a mesh.
     hide_all_blocks: bool,
-    /// Waiting on the user to accept the other client flavour for the
-    /// selected region, drawn as an in-app prompt.
-    pending_flavour: Option<PendingFlavour>,
     open_context_radius: usize,
-    keyboard_height_adjust: bool,
-    status: String,
-}
-
-impl EditorUi {
-    // Project preparation only needs visualization settings, never a potentially large selection.
-    fn for_new_project(&self) -> Self {
-        Self {
-            theme: self.theme,
-            visual_stride: self.visual_stride,
-            show_nswe_icons: self.show_nswe_icons,
-            textured_view: self.textured_view,
-            show_selected_layer_only: self.show_selected_layer_only,
-            show_all_open_cells: self.show_all_open_cells,
-            hide_fully_open_blocks: self.hide_fully_open_blocks,
-            hide_all_blocks: self.hide_all_blocks,
-            open_context_radius: self.open_context_radius,
-            selection_hidden: true,
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
 enum EditorAction {
-    OpenProject,
     Save,
     ApplyPreset(u8),
     SetHeight(i32),
@@ -436,10 +421,10 @@ impl EditorOverlayOptions {
     fn from_ui(ui: &EditorUi) -> Self {
         Self {
             selected: ui.selected,
-            open_context_radius: ui.open_context_radius,
-            show_all_open_cells: ui.show_all_open_cells,
-            hide_fully_open_blocks: ui.hide_fully_open_blocks,
-            show_selected_layer_only: ui.show_selected_layer_only,
+            open_context_radius: ui.filters.open_context_radius,
+            show_all_open_cells: ui.filters.show_all_open_cells,
+            hide_fully_open_blocks: ui.filters.hide_fully_open_blocks,
+            show_selected_layer_only: ui.filters.show_selected_layer_only,
         }
     }
 
@@ -596,9 +581,12 @@ impl EditorView {
             theme,
             brush_width: 1,
             brush_height: 1,
-            visual_stride: 1,
-            show_nswe_icons: true,
-            open_context_radius: 16,
+            filters: ViewFilters {
+                visual_stride: 1,
+                show_nswe_icons: true,
+                open_context_radius: 16,
+                ..Default::default()
+            },
             ..Default::default()
         };
         ui.status = "Informe o cliente e a geodata para carregar o projeto.".into();
@@ -638,7 +626,7 @@ impl EditorView {
             0,
             bytemuck::bytes_of(&uniform),
         );
-        if self.session.ui.textured_view {
+        if self.session.ui.filters.textured_view {
             if let Some(scene) = &mut self.textured_scene {
                 scene.update_view(&uniform.view_projection, self.preview.camera.forward());
             }
@@ -676,14 +664,14 @@ impl EditorView {
                 1.0,
             );
             if self.session.loaded {
-                match (self.session.ui.textured_view, &self.textured_scene) {
+                match (self.session.ui.filters.textured_view, &self.textured_scene) {
                     (true, Some(scene)) => {
                         scene.draw(&mut pass, &self.preview.camera_bind_group);
                     }
                     _ => self.preview.draw_collision_meshes(&mut pass, false),
                 }
             }
-            let blocks_visible = self.session.loaded && !self.session.ui.hide_all_blocks;
+            let blocks_visible = self.session.loaded && !self.session.ui.filters.hide_all_blocks;
             if blocks_visible {
                 self.overlays.draw_geodata(
                     &mut pass,
@@ -693,7 +681,7 @@ impl EditorView {
                 );
                 // The selected cells already use yellow in the base geodata
                 // mesh. Draw only their NSWE glyphs over that same surface.
-                if self.session.ui.show_nswe_icons {
+                if self.session.ui.filters.show_nswe_icons {
                     self.overlays.draw_icons(
                         &mut pass,
                         &self.preview.nswe_icon_pipeline,
@@ -720,17 +708,6 @@ impl EditorView {
 }
 
 impl EditorView {
-    fn apply(&mut self, action: EditorAction) {
-        if self.loading.is_project_loading() {
-            return;
-        }
-        if matches!(action, EditorAction::OpenProject) {
-            self.open_project();
-        } else {
-            self.session.apply(action);
-        }
-    }
-
     fn persist_memory(&self) -> Result<()> {
         if let Some(memory) = self
             .loading
@@ -794,9 +771,10 @@ impl EditorView {
             ray,
             self.session
                 .ui
+                .filters
                 .show_selected_layer_only
                 .then_some(self.session.ui.visible_layer),
-            self.session.ui.hide_fully_open_blocks,
+            self.session.ui.filters.hide_fully_open_blocks,
         )
     }
 }
@@ -2145,9 +2123,7 @@ impl CameraInput {
         }
         self.update_dual_button_navigation();
         if self.dual_button_navigation {
-            session.ui.pending_plain_selection = false;
-            session.ui.rectangle_start = None;
-            session.pending_line = None;
+            session.cancel_gesture();
         }
     }
     fn update_dual_button_navigation(&mut self) {
@@ -4396,8 +4372,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        session.number(Number::Width, 300);
-        session.number(Number::Depth, 0);
+        session.number(Number::BrushWidth, 300);
+        session.number(Number::BrushHeight, 0);
         assert_eq!((session.ui.brush_width, session.ui.brush_height), (256, 1));
         session.number(Number::X, 2500);
         session.number(Number::Y, -9);
@@ -4407,12 +4383,12 @@ mod tests {
             session.apply(EditorAction::ApplyPreset(mask));
             assert_eq!(session.document.cell(point).unwrap().nswe, mask);
         }
-        session.number(Number::Height, 20000);
+        session.number(Number::CellHeight, 20000);
         assert_eq!(
             session.document.cell(point).unwrap().height,
             l2j::MAX_EDITABLE_HEIGHT
         );
-        session.number(Number::Height, -20000);
+        session.number(Number::CellHeight, -20000);
         assert_eq!(
             session.document.cell(point).unwrap().height,
             l2j::MIN_EDITABLE_HEIGHT
@@ -4421,7 +4397,7 @@ mod tests {
         assert_eq!(editor_active_selection_count(&session.ui), 64);
         session.number(Number::X, 20);
         assert_eq!(editor_active_selection_count(&session.ui), 1);
-        session.number(Number::Height, 81);
+        session.number(Number::CellHeight, 81);
         assert_eq!(
             session
                 .document
@@ -4446,6 +4422,24 @@ mod tests {
             session.document.cell(point).unwrap().height,
             l2j::MIN_EDITABLE_HEIGHT
         );
+    }
+
+    #[test]
+    fn project_error_survives_edits_and_only_marks_its_own_field() {
+        let mut session = EditorSession::new(Document::blank(), true, EditorUi::default());
+        session.project_failed(ProjectPicker::Client, "Maps/22_22.unr ausente".into());
+        session.number(Number::Y, 58);
+        assert_eq!(
+            session.field_error(ProjectPicker::Client),
+            Some("Maps/22_22.unr ausente")
+        );
+        assert_eq!(session.field_error(ProjectPicker::Geodata), None);
+        assert!(session.begin_picker(ProjectPicker::Client));
+        session.finish_picker(None);
+        assert!(session.field_error(ProjectPicker::Client).is_some());
+        assert!(session.begin_picker(ProjectPicker::Client));
+        session.finish_picker(Some(PathBuf::from("another-client")));
+        assert_eq!(session.field_error(ProjectPicker::Client), None);
     }
 
     #[test]
@@ -4790,7 +4784,7 @@ mod tests {
     fn editing_a_floor_tracks_its_index_across_reordering_and_history() {
         let mut session = EditorSession::new(two_floors(), true, EditorUi::default());
         session.number(Number::Layer, 1);
-        session.number(Number::Height, -64);
+        session.number(Number::CellHeight, -64);
         assert_eq!(session.ui.selected.layer, 0);
         session.apply(EditorAction::Undo);
         assert_eq!(session.ui.selected.layer, 1);

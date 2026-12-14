@@ -80,11 +80,11 @@ pub(super) fn run(options: EditorOptions) -> Result<()> {
     failure.take().map_or(Ok(()), Err)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Overlay {
     Menu,
     Help,
-    Status,
+    Status(gpui::SharedString),
     Flavour,
 }
 
@@ -198,9 +198,7 @@ impl Workspace {
         self.look = None;
         if let Ok(view) = &mut self.view {
             view.preview.input = CameraInput::default();
-            view.session.ui.pending_plain_selection = false;
-            view.session.ui.rectangle_start = None;
-            view.session.pending_line = None;
+            view.session.cancel_gesture();
         }
     }
 
@@ -261,7 +259,10 @@ impl Workspace {
             self.execute(action, window, cx);
             return;
         }
-        if !view.session.loaded || (down && !self.focus.is_focused(window)) {
+        if !view.session.loaded
+            || view.loading.is_project_loading()
+            || (down && !self.focus.is_focused(window))
+        {
             return;
         }
         let code = match key {
@@ -273,7 +274,7 @@ impl Workspace {
             "e" => KeyCode::KeyE,
             "up" | "down" if down && view.session.ui.keyboard_height_adjust => {
                 self.execute(
-                    Command::Step(super::Number::Height, if key == "up" { 1 } else { -1 }),
+                    Command::Step(super::Number::CellHeight, if key == "up" { 1 } else { -1 }),
                     window,
                     cx,
                 );
@@ -303,6 +304,16 @@ impl Workspace {
         cx.notify();
     }
 
+    // Apply each raw delta in the button mode under which it arrived.
+    fn drain_motion(view: &mut View, look: Option<&native::Look>) {
+        if let Some(look) = look {
+            let (x, y) = look.delta();
+            view.preview
+                .input
+                .apply_mouse_motion(&mut view.preview.camera, x, y);
+        }
+    }
+
     fn pointer_down(
         &mut self,
         event: &MouseDownEvent,
@@ -320,6 +331,7 @@ impl Workspace {
         if view.loading.is_project_loading() {
             return;
         }
+        Self::drain_motion(view, self.look.as_ref());
         let right = event.button == MouseButton::Right;
         if right {
             match native::Look::begin(window) {
@@ -351,6 +363,7 @@ impl Workspace {
         let Ok(view) = &mut self.view else {
             return;
         };
+        Self::drain_motion(view, self.look.as_ref());
         let right = event.button == MouseButton::Right;
         if right {
             self.look = None;
@@ -443,7 +456,7 @@ impl View {
         origin: Point<Pixels>,
         factor: f32,
     ) -> Option<super::LayerAddress> {
-        if self.session.ui.hide_all_blocks {
+        if self.session.ui.filters.hide_all_blocks {
             return None;
         }
         let x = f32::from(at.x) * factor - (f32::from(origin.x) * factor).round();
@@ -457,10 +470,11 @@ impl Render for Workspace {
         let view = match &mut self.view {
             Ok(view) => view,
             Err(error) => {
+                let p = Palette::from(editor::load_memory().theme);
                 return div()
                     .size_full()
-                    .bg(rgb(0x282828))
-                    .text_color(rgb(0xf28b82))
+                    .bg(p.bg)
+                    .text_color(p.error)
                     .child(error.to_string())
                     .into_any_element();
             }
@@ -478,18 +492,16 @@ impl Render for Workspace {
         view.poll_loading();
         if replacing && !view.loading.is_project_loading() {
             if view.session.ui.pending_flavour.is_some() {
-                self.overlay = Some(Overlay::Flavour);
+                self.show(Some(Overlay::Flavour), cx);
                 window.focus(&self.focus, cx);
-            } else if view.session.invalid_field.is_none() {
+            } else if view.session.project_error.is_none() {
                 self.tab = Tab::Inspector;
                 view.preview.input = CameraInput::default();
             }
         }
+        let view = self.view.as_mut().expect("attached viewport");
+        Self::drain_motion(view, self.look.as_ref());
         let preview = &mut view.preview;
-        if let Some(look) = &self.look {
-            let (x, y) = look.delta();
-            preview.input.apply_mouse_motion(&mut preview.camera, x, y);
-        }
         let moving = !preview.input.pressed.is_empty();
         if moving {
             if window.modifiers().shift {
@@ -590,7 +602,7 @@ impl Render for Workspace {
                             .child(workspace::toolbar(view, width - panel_width - 32., cx))
                             .child(map),
                     )
-                    .child(self.split(cx))
+                    .child(self.split(p, cx))
                     .child(self.panel(view, panel_width, cx)),
             )
             .child(workspace::status(view, width, cx))

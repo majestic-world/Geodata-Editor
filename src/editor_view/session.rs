@@ -6,13 +6,13 @@ pub(super) enum Number {
     X,
     Y,
     Layer,
-    Width,
-    Depth,
-    Height,
+    BrushWidth,
+    BrushHeight,
+    CellHeight,
 }
 impl Number {
     pub(super) fn step(self) -> i32 {
-        if self == Self::Height {
+        if self == Self::CellHeight {
             i32::from(l2j::HEIGHT_STEP)
         } else {
             1
@@ -24,10 +24,10 @@ impl EditorSession {
         match field {
             Number::X => self.ui.selected.x as i32,
             Number::Y => self.ui.selected.y as i32,
-            Number::Width => self.ui.brush_width as i32,
-            Number::Depth => self.ui.brush_height as i32,
+            Number::BrushWidth => self.ui.brush_width as i32,
+            Number::BrushHeight => self.ui.brush_height as i32,
             Number::Layer => self.ui.visible_layer as i32,
-            Number::Height => self
+            Number::CellHeight => self
                 .document
                 .cell(self.ui.selected)
                 .map_or(0, |cell| i32::from(cell.height)),
@@ -45,15 +45,15 @@ impl EditorSession {
                 ui.visible_layer = value.clamp(0, self.max_layer_count as i32 - 1) as usize;
                 ui.selected.layer = ui.visible_layer;
             }
-            Number::Width => {
+            Number::BrushWidth => {
                 ui.brush_width = value.clamp(1, 256) as usize;
                 return;
             }
-            Number::Depth => {
+            Number::BrushHeight => {
                 ui.brush_height = value.clamp(1, 256) as usize;
                 return;
             }
-            Number::Height => {
+            Number::CellHeight => {
                 self.apply(EditorAction::SetHeight(value.clamp(
                     i32::from(l2j::MIN_EDITABLE_HEIGHT),
                     i32::from(l2j::MAX_EDITABLE_HEIGHT),
@@ -87,7 +87,7 @@ pub(super) struct EditorSession {
     pub(super) max_layer_count: usize,
     pub(super) pending_line: Option<LayerAddress>,
     pub(super) picker: Option<ProjectPicker>,
-    pub(super) invalid_field: Option<ProjectPicker>,
+    pub(super) project_error: Option<(ProjectPicker, String)>,
     pub(super) overlay_dirty: bool,
 }
 
@@ -101,14 +101,14 @@ impl EditorSession {
             max_layer_count,
             pending_line: None,
             picker: None,
-            invalid_field: None,
+            project_error: None,
             overlay_dirty: false,
         }
     }
     pub(super) fn apply(&mut self, action: EditorAction) {
         let bx = self.ui.selected.x / 8;
         let by = self.ui.selected.y / 8;
-        if !matches!(action, EditorAction::OpenProject) && (!self.loaded) {
+        if !self.loaded {
             self.ui.status = "Carregue o cliente e a geodata antes de editar.".into();
             return;
         }
@@ -125,7 +125,6 @@ impl EditorSession {
             return;
         }
         match action {
-            EditorAction::OpenProject => return,
             EditorAction::Save => self.save_opened_file(),
             EditorAction::Undo => {
                 if self.document.undo() {
@@ -242,7 +241,7 @@ impl EditorSession {
             self.ui.brush_width,
             self.ui.brush_height,
             self.ui.brush_anchor,
-            self.ui.hide_fully_open_blocks,
+            self.ui.filters.hide_fully_open_blocks,
         );
         if selection.is_empty() {
             self.ui.status = "O pincel não encontrou células editáveis nessa área.".into();
@@ -288,6 +287,18 @@ impl EditorSession {
         self.ui.selection.len()
     }
 
+    pub(super) fn project_failed(&mut self, field: ProjectPicker, message: String) {
+        self.ui.status.clone_from(&message);
+        self.project_error = Some((field, message));
+    }
+
+    pub(super) fn field_error(&self, field: ProjectPicker) -> Option<&str> {
+        self.project_error
+            .as_ref()
+            .filter(|(kind, _)| *kind == field)
+            .map(|(_, message)| message.as_str())
+    }
+
     pub(super) fn begin_picker(&mut self, kind: ProjectPicker) -> bool {
         if self.picker.is_some() || self.ui.pending_flavour.is_some() {
             return false;
@@ -300,7 +311,7 @@ impl EditorSession {
         let (Some(kind), Some(path)) = (self.picker.take(), path) else {
             return;
         };
-        self.invalid_field = None;
+        self.project_error = None;
         let field = match kind {
             ProjectPicker::Client => &mut self.ui.client_root,
             ProjectPicker::Geodata => &mut self.ui.open_path,
@@ -380,15 +391,20 @@ impl EditorSession {
         self.overlay_dirty = true;
     }
 
+    pub(super) fn cancel_gesture(&mut self) {
+        self.ui.pending_plain_selection = false;
+        self.ui.rectangle_start = None;
+        self.pending_line = None;
+    }
+
     pub(super) fn clear_active_selection(&mut self) {
+        self.cancel_gesture();
         if self.ui.selection_hidden || !self.loaded {
             return;
         }
         self.ui.selection_hidden = true;
         self.ui.selection.clear();
-        self.ui.rectangle_start = None;
         self.ui.line_start = None;
-        self.ui.pending_plain_selection = false;
         self.overlay_dirty = true;
         self.ui.status = "Seleção removida.".into();
     }

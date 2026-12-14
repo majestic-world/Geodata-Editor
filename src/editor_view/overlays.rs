@@ -219,7 +219,7 @@ impl OverlaySnapshot {
         let mut visibility = EditorOverlayOptions::from_ui(ui);
         visibility.selected.layer = ui.visible_layer;
         Self {
-            stride: ui.visual_stride.max(1),
+            stride: ui.filters.visual_stride.max(1),
             visibility,
             selection: EditorSelectionLookup::new(document, selection),
         }
@@ -369,7 +369,7 @@ impl ChunkUpdates {
 }
 
 fn icons_visible(ui: &EditorUi) -> bool {
-    ui.show_nswe_icons && !ui.hide_all_blocks
+    ui.filters.show_nswe_icons && !ui.filters.hide_all_blocks
 }
 
 fn chunk_blocks(index: usize) -> (Range<usize>, Range<usize>) {
@@ -410,7 +410,7 @@ mod tests {
 
     use crate::{editor::EditorOptions, l2j::LayerAddress};
 
-    use super::super::welcome_source_map;
+    use super::super::{ViewFilters, welcome_source_map};
     use super::{
         BLOCKS_PER_AXIS, CHUNK_COUNT, ChunkUpdates, CpuGeodata, CpuNsweIcons, Document, EditorUi,
         OverlaySnapshot, SourceMap, editor_geodata_instances_in_blocks,
@@ -470,7 +470,7 @@ mod tests {
                 canonical_instances(self.geodata.iter().flat_map(|mesh| mesh.instances.iter())),
                 canonical_instances(full.instances.iter()),
             );
-            if ui.show_nswe_icons && !ui.hide_all_blocks {
+            if ui.filters.show_nswe_icons && !ui.filters.hide_all_blocks {
                 let full = editor_nswe_icon_instances_in_blocks(
                     map,
                     document,
@@ -508,9 +508,12 @@ mod tests {
         let mut ui = EditorUi {
             selected: LayerAddress::new(128, 66, 0),
             selection_hidden: true,
-            show_all_open_cells: true,
-            show_nswe_icons: true,
-            visual_stride: 3,
+            filters: ViewFilters {
+                show_all_open_cells: true,
+                show_nswe_icons: true,
+                visual_stride: 3,
+                ..Default::default()
+            },
             ..EditorUi::default()
         };
         let mut cache = CpuCache::new();
@@ -532,22 +535,25 @@ mod tests {
         let mut document = Document::blank();
         let mut ui = EditorUi {
             selected: LayerAddress::new(130, 130, 0),
-            show_nswe_icons: true,
-            open_context_radius: 8,
-            visual_stride: 1,
+            filters: ViewFilters {
+                show_nswe_icons: true,
+                open_context_radius: 8,
+                visual_stride: 1,
+                ..Default::default()
+            },
             ..EditorUi::default()
         };
         let mut cache = CpuCache::new();
         cache.refresh(&map, &mut document, &ui);
-        ui.show_nswe_icons = false;
+        ui.filters.show_nswe_icons = false;
         document.force_set_nswe([ui.selected], 0, "Block selected cell");
         let (geodata, icons) = cache.refresh(&map, &mut document, &ui);
         assert_eq!(geodata, [17]);
         assert!(icons.is_empty(), "hidden glyphs must not be generated");
         cache.assert_matches_full(&map, &document, &ui);
 
-        ui.show_nswe_icons = true;
-        ui.hide_all_blocks = true;
+        ui.filters.show_nswe_icons = true;
+        ui.filters.hide_all_blocks = true;
         document
             .set_height([ui.selected], 64, "Raise cell")
             .unwrap();
@@ -556,7 +562,7 @@ mod tests {
             icons.is_empty(),
             "the master hide filter also defers glyphs"
         );
-        ui.hide_all_blocks = false;
+        ui.filters.hide_all_blocks = false;
         let (geodata, icons) = cache.refresh(&map, &mut document, &ui);
         assert!(geodata.is_empty());
         assert_eq!(icons, [17]);
@@ -580,9 +586,12 @@ mod tests {
         let mut ui = EditorUi {
             selected: LayerAddress::new(127, 127, 0),
             selection_hidden: true,
-            show_nswe_icons: true,
-            open_context_radius: 2,
-            visual_stride: 1,
+            filters: ViewFilters {
+                show_nswe_icons: true,
+                open_context_radius: 2,
+                visual_stride: 1,
+                ..Default::default()
+            },
             ..EditorUi::default()
         };
         let mut cache = CpuCache::new();
@@ -592,7 +601,7 @@ mod tests {
         assert_eq!(geodata, [0, 1, 16, 17, 18, 33, 34]);
         cache.assert_matches_full(&map, &document, &ui);
 
-        ui.open_context_radius = 0;
+        ui.filters.open_context_radius = 0;
         cache.refresh(&map, &mut document, &ui);
         cache.assert_matches_full(&map, &document, &ui);
         let (geodata, icons) = cache.refresh(&map, &mut document, &ui);
@@ -606,19 +615,22 @@ mod tests {
         document.convert_simple_to_complex(0, 0).unwrap();
         let mut ui = EditorUi {
             selection_hidden: true,
-            show_nswe_icons: true,
-            open_context_radius: 8,
-            visual_stride: 1,
+            filters: ViewFilters {
+                show_nswe_icons: true,
+                open_context_radius: 8,
+                visual_stride: 1,
+                ..Default::default()
+            },
             ..EditorUi::default()
         };
         let mut cache = CpuCache::new();
         cache.refresh(&map, &mut document, &ui);
         let changes: [fn(&mut EditorUi); 5] = [
-            |ui| ui.visual_stride = 3,
-            |ui| ui.show_selected_layer_only = true,
+            |ui| ui.filters.visual_stride = 3,
+            |ui| ui.filters.show_selected_layer_only = true,
             |ui| ui.visible_layer = 1,
-            |ui| ui.show_all_open_cells = true,
-            |ui| ui.hide_fully_open_blocks = true,
+            |ui| ui.filters.show_all_open_cells = true,
+            |ui| ui.filters.hide_fully_open_blocks = true,
         ];
         for change in changes {
             change(&mut ui);

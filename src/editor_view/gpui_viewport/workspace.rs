@@ -27,11 +27,13 @@ impl View {
         let ui = &self.session.ui;
         match item {
             Display::Wire | Display::Cull | Display::Hide => true,
-            Display::All => !ui.hide_all_blocks && !ui.hide_fully_open_blocks,
+            Display::All => !ui.filters.hide_all_blocks && !ui.filters.hide_fully_open_blocks,
             Display::Radius(_) => {
-                !ui.hide_all_blocks && !ui.hide_fully_open_blocks && !ui.show_all_open_cells
+                !ui.filters.hide_all_blocks
+                    && !ui.filters.hide_fully_open_blocks
+                    && !ui.filters.show_all_open_cells
             }
-            _ => !ui.hide_all_blocks,
+            _ => !ui.filters.hide_all_blocks,
         }
     }
     pub(super) fn toggle_display(&mut self, item: Display) {
@@ -39,13 +41,13 @@ impl View {
         match item {
             Display::Wire => self.preview.ui.wireframe ^= true,
             Display::Cull => self.preview.ui.culling ^= true,
-            Display::Icons => ui.show_nswe_icons ^= true,
-            Display::Hide => ui.hide_all_blocks ^= true,
-            Display::Restricted => ui.hide_fully_open_blocks ^= true,
-            Display::All => ui.show_all_open_cells ^= true,
-            Display::Layer => ui.show_selected_layer_only ^= true,
-            Display::Detail(stride) => ui.visual_stride = stride,
-            Display::Radius(radius) => ui.open_context_radius = radius,
+            Display::Icons => ui.filters.show_nswe_icons ^= true,
+            Display::Hide => ui.filters.hide_all_blocks ^= true,
+            Display::Restricted => ui.filters.hide_fully_open_blocks ^= true,
+            Display::All => ui.filters.show_all_open_cells ^= true,
+            Display::Layer => ui.filters.show_selected_layer_only ^= true,
+            Display::Detail(stride) => ui.filters.visual_stride = stride,
+            Display::Radius(radius) => ui.filters.open_context_radius = radius,
         }
         if !matches!(
             item,
@@ -67,7 +69,12 @@ pub(super) fn toolbar(view: &View, width: f32, cx: &mut Context<Workspace>) -> D
             view.preview.ui.wireframe,
         ),
         ("Culling", Icon::Eye, Display::Cull, view.preview.ui.culling),
-        ("NSWE", Icon::Compass, Display::Icons, ui.show_nswe_icons),
+        (
+            "NSWE",
+            Icon::Compass,
+            Display::Icons,
+            ui.filters.show_nswe_icons,
+        ),
     ];
     let labels = width > 650.;
     let mut bar = row()
@@ -95,7 +102,7 @@ pub(super) fn toolbar(view: &View, width: f32, cx: &mut Context<Workspace>) -> D
         )
         .icon(Icon::Cube)
         .hint("Texturas do cliente")
-        .style(toggle(ui.textured_view))
+        .style(toggle(ui.filters.textured_view))
         .draw(view, cx),
     )
     .child(div().flex_1())
@@ -212,7 +219,7 @@ impl Workspace {
                         "hide",
                         "Ocultar todos os blocos",
                         Command::Show(Display::Hide),
-                        ui.hide_all_blocks,
+                        ui.filters.hide_all_blocks,
                         cx,
                     ))
                     .child(check(
@@ -220,7 +227,7 @@ impl Workspace {
                         "restricted",
                         "Ocultar blocos 100% livres",
                         Command::Show(Display::Restricted),
-                        ui.hide_fully_open_blocks,
+                        ui.filters.hide_fully_open_blocks,
                         cx,
                     ))
                     .child(check(
@@ -228,7 +235,7 @@ impl Workspace {
                         "all",
                         "Mostrar toda a geodata aberta",
                         Command::Show(Display::All),
-                        ui.show_all_open_cells,
+                        ui.filters.show_all_open_cells,
                         cx,
                     ))
                     .child(check(
@@ -236,7 +243,7 @@ impl Workspace {
                         "layer-only",
                         "Isolar camada selecionada",
                         Command::Show(Display::Layer),
-                        ui.show_selected_layer_only,
+                        ui.filters.show_selected_layer_only,
                         cx,
                     ))
             }))
@@ -251,7 +258,7 @@ impl Workspace {
                                 Command::Show(Display::Detail(n)),
                                 format!("1:{n}"),
                             )
-                            .style(toggle(ui.visual_stride == n))
+                            .style(toggle(ui.filters.visual_stride == n))
                             .draw(view, cx)
                             .flex_1()
                         })))
@@ -262,7 +269,7 @@ impl Workspace {
                                 Command::Show(Display::Radius(n)),
                                 n.to_string(),
                             )
-                            .style(toggle(ui.open_context_radius == n))
+                            .style(toggle(ui.filters.open_context_radius == n))
                             .draw(view, cx)
                             .flex_1()
                         })))
@@ -326,14 +333,14 @@ impl Workspace {
                     .child(content),
             )
     }
-    pub(super) fn split(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn split(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         row()
             .flex_none()
             .justify_center()
             .w(px(8.))
             .h_full()
             .cursor(CursorStyle::ResizeLeftRight)
-            .child(div().w(px(2.)).rounded(px(1.)).h(px(36.)).bg(rgb(0x777777)))
+            .child(div().w(px(2.)).rounded(px(1.)).h(px(36.)).bg(p.muted))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -379,7 +386,13 @@ pub(super) fn status(view: &View, width: f32, cx: &mut Context<Workspace>) -> An
     );
     let color = if ui.status.starts_with("Salvo") {
         p.good
-    } else if ui.status.starts_with("Falha") || view.session.invalid_field.is_some() {
+    } else if ui.status.starts_with("Falha")
+        || view
+            .session
+            .project_error
+            .as_ref()
+            .is_some_and(|(_, message)| message == &ui.status)
+    {
         p.error
     } else {
         p.muted

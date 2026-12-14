@@ -6,6 +6,43 @@ use super::{
     *,
 };
 
+struct PathField<'a> {
+    id: &'static str,
+    title: &'static str,
+    value: &'a str,
+    empty: &'static str,
+    icon: Icon,
+}
+
+impl ProjectPicker {
+    fn field(self, ui: &super::super::EditorUi) -> PathField<'_> {
+        let (id, title, value, empty, icon) = match self {
+            ProjectPicker::Client => (
+                "client",
+                "Pasta do cliente",
+                &ui.client_root,
+                "Selecionar pasta do Lineage II",
+                Icon::Open,
+            ),
+            ProjectPicker::Geodata => (
+                "geodata",
+                "Arquivo de geodata",
+                &ui.open_path,
+                "Selecionar .l2j, .l2g ou _conv.dat",
+                Icon::File,
+            ),
+        };
+
+        PathField {
+            id,
+            title,
+            value,
+            empty,
+            icon,
+        }
+    }
+}
+
 impl Workspace {
     pub(super) fn pick_path(
         &mut self,
@@ -19,10 +56,7 @@ impl Workspace {
         }
         let ui = &view.session.ui;
         let dialog = AsyncFileDialog::new().set_parent(window);
-        let (value, title) = match kind {
-            ProjectPicker::Client => (&ui.client_root, "Selecionar cliente Lineage II"),
-            ProjectPicker::Geodata => (&ui.open_path, "Selecionar geodata"),
-        };
+        let PathField { value, title, .. } = kind.field(ui);
         let mut dialog = dialog.set_title(title);
         if let Some(dir) = dialog_directory(value) {
             dialog = dialog.set_directory(dir);
@@ -53,23 +87,14 @@ fn path_field(view: &View, kind: ProjectPicker, cx: &mut Context<Workspace>) -> 
     let session = &view.session;
     let ui = &session.ui;
     let p = Palette::from(ui.theme);
-    let (id, title, value, empty, icon) = match kind {
-        ProjectPicker::Client => (
-            "client",
-            "Pasta do cliente",
-            &ui.client_root,
-            "Selecionar pasta do Lineage II",
-            Icon::Open,
-        ),
-        ProjectPicker::Geodata => (
-            "geodata",
-            "Arquivo de geodata",
-            &ui.open_path,
-            "Selecionar .l2j, .l2g ou _conv.dat",
-            Icon::File,
-        ),
-    };
-    let invalid = session.invalid_field == Some(kind);
+    let PathField {
+        id,
+        title,
+        value,
+        empty,
+        icon,
+    } = kind.field(ui);
+    let error = session.field_error(kind);
     let action = Command::Pick(kind);
     let hint = if value.is_empty() { empty } else { value }.to_owned();
     let field = Button::new(id, action, "")
@@ -79,7 +104,7 @@ fn path_field(view: &View, kind: ProjectPicker, cx: &mut Context<Workspace>) -> 
         .h(px(42.))
         .px_3()
         .bg(p.well)
-        .border_color(if invalid { p.error } else { p.line })
+        .border_color(if error.is_some() { p.error } else { p.line })
         .justify_start()
         .child(icon.draw(17.).text_color(p.muted))
         .child(
@@ -97,12 +122,12 @@ fn path_field(view: &View, kind: ProjectPicker, cx: &mut Context<Workspace>) -> 
         .gap_2()
         .child(div().font_weight(FontWeight::MEDIUM).child(title))
         .child(field)
-        .when(invalid, |b| {
+        .when_some(error, |b, message| {
             b.child(
                 div()
                     .text_color(p.error)
                     .text_size(px(12.))
-                    .child(ui.status.clone()),
+                    .child(message.to_owned()),
             )
         })
 }

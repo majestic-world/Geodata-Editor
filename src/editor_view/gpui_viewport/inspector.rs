@@ -86,8 +86,8 @@ impl Workspace {
                     .child(
                         row()
                             .gap_2()
-                            .child(self.numeric(view, Number::Width, "Largura", cx))
-                            .child(self.numeric(view, Number::Depth, "Altura do pincel", cx)),
+                            .child(self.numeric(view, Number::BrushWidth, "Largura", cx))
+                            .child(self.numeric(view, Number::BrushHeight, "Altura do pincel", cx)),
                     )
                     .child(row().gap_1().children(
                         [BrushAnchor::Left, BrushAnchor::Center, BrushAnchor::Right].map(
@@ -136,7 +136,12 @@ impl Workspace {
                             row()
                                 .gap_2()
                                 .items_end()
-                                .child(self.numeric(view, Number::Height, "Altura da célula", cx))
+                                .child(self.numeric(
+                                    view,
+                                    Number::CellHeight,
+                                    "Altura da célula",
+                                    cx,
+                                ))
                                 .child(div().flex_1().child(check(
                                     view,
                                     "arrows",

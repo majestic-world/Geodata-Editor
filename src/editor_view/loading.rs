@@ -14,10 +14,11 @@ use std::{
 use wgpu::util::DeviceExt;
 
 use super::{
-    CollisionMeshes, EditorUi, EditorView, FALLBACK_MATERIAL_RGBA, PendingFlavour, TexturedBatch,
-    TexturedPipelineKey, TexturedPipelineResources, TexturedScene, create_material_bind_group,
-    create_material_sampler, create_material_texture, create_textured_pipeline, map_origin,
-    map_package_or_prompt, overlays::OverlayMeshes, textured_batch_vertices,
+    CollisionMeshes, EditorUi, EditorView, FALLBACK_MATERIAL_RGBA, PendingFlavour, ProjectPicker,
+    TexturedBatch, TexturedPipelineKey, TexturedPipelineResources, TexturedScene, ViewFilters,
+    create_material_bind_group, create_material_sampler, create_material_texture,
+    create_textured_pipeline, map_origin, map_package_or_prompt, overlays::OverlayMeshes,
+    textured_batch_vertices,
 };
 use crate::{
     editor::{self, EditorMemory, MapType},
@@ -78,7 +79,7 @@ struct ProjectSettings {
     path: PathBuf,
     region: String,
     map_type: MapType,
-    ui: EditorUi,
+    filters: ViewFilters,
 }
 
 /// Identity of the installed project, not of the editable welcome form.
@@ -113,7 +114,7 @@ struct PreparedProject {
 enum ProjectOutcome {
     Ready(Box<PreparedProject>),
     Prompt(ProjectSettings, PendingFlavour),
-    Error(String),
+    Error(ProjectPicker, String),
 }
 
 struct PreparedVisual {
@@ -178,34 +179,44 @@ impl EditorView {
         {
             return;
         }
-        self.session.invalid_field = Some(super::ProjectPicker::Client);
         let client_text = self.session.ui.client_root.trim();
         if client_text.is_empty() {
-            self.session.ui.status = "Informe a pasta raiz do cliente Lineage II.".into();
+            self.session.project_failed(
+                ProjectPicker::Client,
+                "Informe a pasta raiz do cliente Lineage II.".into(),
+            );
             return;
         }
         if !std::path::Path::new(client_text).is_dir() {
-            self.session.ui.status = "Pasta de cliente inacessível.".into();
+            self.session.project_failed(
+                ProjectPicker::Client,
+                "Pasta de cliente inacessível.".into(),
+            );
             return;
         }
-        self.session.invalid_field = Some(super::ProjectPicker::Geodata);
         let geodata_text = self.session.ui.open_path.trim();
         if geodata_text.is_empty() {
-            self.session.ui.status = "Selecione a geodata que será editada.".into();
+            self.session.project_failed(
+                ProjectPicker::Geodata,
+                "Selecione a geodata que será editada.".into(),
+            );
             return;
         }
         let path = PathBuf::from(geodata_text);
         let Some(region) = self.session.region() else {
-            self.session.ui.status = format!("Nome de geodata inválido: {}", path.display());
+            self.session.project_failed(
+                ProjectPicker::Geodata,
+                format!("Nome de geodata inválido: {}", path.display()),
+            );
             return;
         };
-        self.session.invalid_field = None;
+        self.session.project_error = None;
         let settings = ProjectSettings {
             client_root: PathBuf::from(client_text),
             path,
             region,
             map_type: self.session.ui.map_type,
-            ui: self.session.ui.for_new_project(),
+            filters: self.session.ui.filters,
         };
         let gpu = self.loading_gpu_context();
         match Job::spawn(self.wake.clone(), move || prepare_project(settings, gpu)) {
@@ -214,7 +225,7 @@ impl EditorView {
                 self.session.ui.pending_flavour = None;
                 self.session.ui.status = "Carregando projeto em segundo plano…".into();
             }
-            Err(error) => self.session.ui.status = error,
+            Err(error) => self.session.project_failed(ProjectPicker::Client, error),
         }
     }
 
@@ -225,12 +236,12 @@ impl EditorView {
         if !self.session.loaded || !self.session.loaded {
             self.session.ui.status =
                 "Carregue um projeto antes de ativar a visualização texturizada.".into();
-            self.session.ui.textured_view = false;
+            self.session.ui.filters.textured_view = false;
             return;
         }
         let Some(active) = self.loading.active.as_ref() else {
             self.session.ui.status = "Abra novamente o projeto para carregar as texturas.".into();
-            self.session.ui.textured_view = false;
+            self.session.ui.filters.textured_view = false;
             return;
         };
         let client_root = active.client_root.clone();
@@ -248,7 +259,7 @@ impl EditorView {
                     "Carregando visualização texturizada em segundo plano…".into();
             }
             Err(error) => {
-                self.session.ui.textured_view = false;
+                self.session.ui.filters.textured_view = false;
                 self.session.ui.status = error;
             }
         }
@@ -273,14 +284,13 @@ impl EditorView {
                 self.session.ui.selected = Default::default();
                 self.session.ui.selection.clear();
                 self.session.ui.selection_hidden = true;
-                self.session.ui.rectangle_start = None;
+                self.session.cancel_gesture();
                 self.session.ui.line_start = None;
-                self.session.ui.pending_plain_selection = false;
                 self.session.ui.pending_flavour = None;
                 self.session.loaded = true;
                 self.preview.camera.reset(self.preview.source_map.bounds);
                 self.session.ui.status = project.status;
-                self.session.invalid_field = None;
+                self.session.project_error = None;
                 if let Err(error) = self.persist_memory() {
                     self.session
                         .ui
@@ -288,12 +298,12 @@ impl EditorView {
                         .push_str(&format!(" Aviso: memória não salva: {error}"));
                 }
                 if project.visual_failed {
-                    self.session.ui.textured_view = false;
+                    self.session.ui.filters.textured_view = false;
                 }
                 // Initial overlays are already GPU-ready. Only changes made to
                 // display filters during loading need reconciliation here.
                 self.refresh_editor_meshes();
-                if self.session.ui.textured_view && self.textured_scene.is_none() {
+                if self.session.ui.filters.textured_view && self.textured_scene.is_none() {
                     self.enable_textured_view();
                 }
             }
@@ -306,9 +316,8 @@ impl EditorView {
                 self.session.ui.status = pending.question();
                 self.session.ui.pending_flavour = Some(pending);
             }
-            Completion::Project(ProjectOutcome::Error(error)) => {
-                self.session.invalid_field = Some(super::ProjectPicker::Geodata);
-                self.session.ui.status = error;
+            Completion::Project(ProjectOutcome::Error(field, error)) => {
+                self.session.project_failed(field, error);
             }
             Completion::Visual(Ok(visual)) => {
                 self.textured_scene = Some(visual.scene);
@@ -320,12 +329,12 @@ impl EditorView {
                 );
             }
             Completion::Visual(Err(error)) => {
-                self.session.ui.textured_view = false;
+                self.session.ui.filters.textured_view = false;
                 self.session.ui.status = error;
             }
             Completion::Disconnected(error) => {
                 if self.textured_scene.is_none() {
-                    self.session.ui.textured_view = false;
+                    self.session.ui.filters.textured_view = false;
                 }
                 self.session.ui.status = error;
             }
@@ -342,60 +351,66 @@ impl EditorView {
     }
 }
 
-fn prepare_project(mut settings: ProjectSettings, gpu: GpuContext) -> ProjectOutcome {
+fn prepare_project(settings: ProjectSettings, gpu: GpuContext) -> ProjectOutcome {
     if !settings.client_root.is_dir() {
-        return ProjectOutcome::Error(format!(
-            "Pasta de cliente inválida: {}",
-            settings.client_root.display()
-        ));
+        return ProjectOutcome::Error(
+            ProjectPicker::Client,
+            format!(
+                "Pasta de cliente inválida: {}",
+                settings.client_root.display()
+            ),
+        );
     }
     let mut document = match Document::open(&settings.path) {
         Ok(document) => document,
-        Err(error) => return ProjectOutcome::Error(format!("Falha ao abrir geodata: {error}")),
+        Err(error) => {
+            return ProjectOutcome::Error(
+                ProjectPicker::Geodata,
+                format!("Falha ao abrir geodata: {error}"),
+            );
+        }
     };
     let loader = PackageLoader::new(settings.client_root.clone(), 0, false);
     let package = match map_package_or_prompt(&loader, &settings.region, settings.map_type) {
         Ok(package) => package,
         Err(Some(pending)) => return ProjectOutcome::Prompt(settings, pending),
         Err(None) => {
-            return ProjectOutcome::Error(format!(
-                "O mapa {} não existe no cliente informado.",
-                settings.map_type.package_name(&settings.region)
-            ));
+            return ProjectOutcome::Error(
+                ProjectPicker::Client,
+                format!(
+                    "O mapa {} não existe no cliente informado.",
+                    settings.map_type.package_name(&settings.region)
+                ),
+            );
         }
     };
     let source_map = match loader.load_map(&package) {
         Ok(source_map) => source_map,
         Err(error) => {
-            return ProjectOutcome::Error(format!("Falha ao carregar Maps/{package}.unr: {error}"));
+            return ProjectOutcome::Error(
+                ProjectPicker::Client,
+                format!("Falha ao carregar Maps/{package}.unr: {error}"),
+            );
         }
     };
     let package_count = loader.loaded_package_count();
     let origin = map_origin(source_map.bounds);
     let collision_meshes = CollisionMeshes::new(&gpu.device, &source_map, origin);
     let max_layer_count = document.max_layer_count().max(1);
-    settings.ui.visible_layer = settings.ui.visible_layer.min(max_layer_count - 1);
-    settings.ui.selected.layer = settings.ui.visible_layer;
-    settings.ui.selection.clear();
-    settings.ui.selection_hidden = true;
-    settings.ui.rectangle_start = None;
-    settings.ui.line_start = None;
-    settings.ui.pending_plain_selection = false;
+    let ui = EditorUi {
+        filters: settings.filters,
+        selection_hidden: true,
+        ..Default::default()
+    };
     let mut overlays = OverlayMeshes::new(&gpu.device);
-    overlays.refresh(
-        &gpu.device,
-        &gpu.queue,
-        &source_map,
-        &mut document,
-        &settings.ui,
-    );
+    overlays.refresh(&gpu.device, &gpu.queue, &source_map, &mut document, &ui);
     finish_upload_batch(&gpu.device, &gpu.queue);
     let mut status = format!(
         "Projeto carregado: {} com {} pacotes de contexto.",
         source_map.name, package_count
     );
     let mut visual_failed = false;
-    let textured_scene = if settings.ui.textured_view {
+    let textured_scene = if settings.filters.textured_view {
         match prepare_visual(&loader, &package, origin, &gpu) {
             Ok(visual) => Some(visual.scene),
             Err(error) => {
@@ -420,7 +435,7 @@ fn prepare_project(mut settings: ProjectSettings, gpu: GpuContext) -> ProjectOut
             origin,
         },
         max_layer_count,
-        visible_layer: settings.ui.visible_layer,
+        visible_layer: ui.visible_layer,
         package_count,
         visual_failed,
         status,
@@ -626,7 +641,7 @@ mod tests {
     use crate::{
         editor::{self, MapType},
         editor_view::{
-            EditorUi, TexturedPipelineResources, create_camera_layout,
+            EditorUi, ProjectPicker, TexturedPipelineResources, ViewFilters, create_camera_layout,
             create_material_texture_layout,
         },
         l2j::Document,
@@ -671,7 +686,7 @@ mod tests {
         let (release, gate) = mpsc::sync_channel(1);
         let job = Job::spawn(None, move || {
             gate.recv().expect("release worker");
-            ProjectOutcome::Error("Unreadable geodata".into())
+            ProjectOutcome::Error(ProjectPicker::Geodata, "Unreadable geodata".into())
         })
         .expect("spawn worker");
         let mut state = LoadingState {
@@ -686,7 +701,7 @@ mod tests {
         assert!(state.is_project_loading());
         release.send(()).expect("release worker");
         match wait_for_completion(&mut state) {
-            Completion::Project(ProjectOutcome::Error(error)) => {
+            Completion::Project(ProjectOutcome::Error(ProjectPicker::Geodata, error)) => {
                 assert_eq!(error, "Unreadable geodata");
             }
             _ => panic!("project failure must survive delivery"),
@@ -755,7 +770,7 @@ mod tests {
             path,
             region,
             map_type: MapType::Classic,
-            ui: EditorUi {
+            filters: ViewFilters {
                 visual_stride: 1,
                 open_context_radius: 16,
                 show_nswe_icons: true,
@@ -779,7 +794,7 @@ mod tests {
                     accepted_flavour = true;
                     settings.map_type = pending.available_type;
                 }
-                Completion::Project(ProjectOutcome::Error(error))
+                Completion::Project(ProjectOutcome::Error(_, error))
                 | Completion::Disconnected(error) => panic!("{error}"),
                 Completion::Visual(_) => panic!("project request returned a visual-only result"),
             }
@@ -805,7 +820,10 @@ mod tests {
             project.collision_meshes.terrain.triangle_count as usize,
             project.source_map.geometry.terrain_triangles * 3,
         );
-        assert!(!project.overlays.needs_icons(&settings.ui));
+        assert!(!project.overlays.needs_icons(&EditorUi {
+            filters: settings.filters,
+            ..Default::default()
+        }));
         assert!(pollster::block_on(device.pop_error_scope()).is_none());
         println!(
             "Loaded {}: {} collision triangles, {} visual batches; document unchanged, icons ready",

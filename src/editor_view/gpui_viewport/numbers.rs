@@ -77,6 +77,10 @@ impl Workspace {
         if !view.enabled(Command::Step(field, 0)) {
             return;
         }
+        if event.keystroke.modifiers.control && matches!(key, "s" | "o" | "z" | "y") {
+            self.commit_number(cx);
+            return;
+        }
         cx.stop_propagation();
         let current = view.session.value(field);
         let draft = self
@@ -118,7 +122,7 @@ impl Workspace {
             }
             _ if !event.keystroke.modifiers.control
                 && (key.len() == 1 && key.as_bytes()[0].is_ascii_digit()
-                    || key == "-" && field == Number::Height) =>
+                    || key == "-" && field == Number::CellHeight) =>
             {
                 if draft.replace {
                     draft.text.clear();
