@@ -143,7 +143,7 @@ impl LoadingState {
 
 impl EditorView {
     pub(super) fn open_project(&mut self) {
-        if self.loading.is_busy() {
+        if self.loading.is_busy() || self.pending_picker.is_some() {
             return;
         }
         let client_text = self.ui.client_root.trim();

@@ -4,14 +4,17 @@ use std::{
     borrow::Cow,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
+    future::Future,
     ops::Range,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, LazyLock},
+    task::{Context, Poll, Waker},
     time::Instant,
 };
 
 use bytemuck::{Pod, Zeroable};
-use rfd::FileDialog;
+use rfd::{AsyncFileDialog, FileHandle};
 use wgpu::util::DeviceExt;
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
@@ -582,6 +585,7 @@ struct EditorView {
     ui: EditorUi,
     overlays: overlays::OverlayMeshes,
     loading: loading::LoadingState,
+    pending_picker: Option<PendingPicker>,
     /// Cached GPU form of the textured visualization, built lazily the
     /// first time `ui.textured_view` is enabled for the current project.
     textured_scene: Option<TexturedScene>,
@@ -660,6 +664,17 @@ enum EditorAction {
     Undo,
     Redo,
     RestoreBlock,
+}
+
+#[derive(Clone, Copy)]
+enum ProjectPicker {
+    Client,
+    Geodata,
+}
+
+struct PendingPicker {
+    kind: ProjectPicker,
+    result: Pin<Box<dyn Future<Output = Option<FileHandle>> + Send>>,
 }
 
 #[derive(Clone, Copy)]
@@ -863,6 +878,7 @@ impl EditorView {
             ui,
             overlays,
             loading: loading::LoadingState::default(),
+            pending_picker: None,
             textured_scene: None,
         };
         if view.loaded && view.has_context {
@@ -1003,6 +1019,7 @@ impl EditorView {
 
     fn render(&mut self) -> std::result::Result<(), wgpu::SurfaceError> {
         self.poll_loading();
+        self.poll_project_picker();
         let output = self.preview.surface.get_current_texture()?;
         let view = output
             .texture
@@ -1477,7 +1494,9 @@ impl EditorView {
         ui.separator();
 
         ui.add_enabled_ui(
-            !self.loading.is_busy() && self.ui.pending_flavour.is_none(),
+            !self.loading.is_busy()
+                && self.ui.pending_flavour.is_none()
+                && self.pending_picker.is_none(),
             |ui| {
                 inspector_section(ui, "Projeto", !self.loaded, |ui| {
                     self.draw_project_section(ui, action)
@@ -1502,10 +1521,7 @@ impl EditorView {
         ui.horizontal(|ui| {
             ui.label("Cliente");
             if chrome::icon_button(ui, Icon::Folder, "Escolher pasta...", false).clicked() {
-                if let Some(path) = pick_client_directory(&self.ui.client_root) {
-                    self.ui.client_root = path.display().to_string();
-                    self.ui.status = "Cliente selecionado. Escolha o tipo e a geodata.".into();
-                }
+                self.start_project_picker(ProjectPicker::Client);
             }
         });
         selected_path_label(
@@ -1528,10 +1544,7 @@ impl EditorView {
         ui.horizontal(|ui| {
             ui.label("Geodata");
             if chrome::icon_button(ui, Icon::Folder, "Escolher geodata...", false).clicked() {
-                if let Some(path) = pick_geodata_file(&self.ui.open_path) {
-                    self.ui.open_path = path.display().to_string();
-                    self.ui.status = "Geodata selecionada. Abra o projeto quando terminar.".into();
-                }
+                self.start_project_picker(ProjectPicker::Geodata);
             }
         });
         selected_path_label(ui, &self.ui.open_path, "Nenhuma geodata selecionada.");
@@ -1554,6 +1567,61 @@ impl EditorView {
             )
             .size(egui::TextStyle::Small.resolve(ui.style()).size + 2.0),
         );
+    }
+
+    fn start_project_picker(&mut self, kind: ProjectPicker) {
+        let dialog = AsyncFileDialog::new().set_parent(self.preview.window.as_ref());
+        let (dialog, current) = match kind {
+            ProjectPicker::Client => (
+                dialog.set_title("Selecionar cliente Lineage II"),
+                &self.ui.client_root,
+            ),
+            ProjectPicker::Geodata => (
+                dialog
+                    .set_title("Selecionar geodata")
+                    .add_filter("Geodata (.l2j, .l2g, _conv.dat)", &["l2j", "l2g", "dat"]),
+                &self.ui.open_path,
+            ),
+        };
+        let dialog = match dialog_directory(current) {
+            Some(directory) => dialog.set_directory(directory),
+            None => dialog,
+        };
+        // A synchronous native dialog can reenter winit's Windows redraw callback.
+        self.pending_picker = Some(PendingPicker {
+            kind,
+            result: match kind {
+                ProjectPicker::Client => Box::pin(dialog.pick_folder()),
+                ProjectPicker::Geodata => Box::pin(dialog.pick_file()),
+            },
+        });
+    }
+
+    fn poll_project_picker(&mut self) {
+        let Some(picker) = &mut self.pending_picker else {
+            return;
+        };
+        // The event loop requests another frame even when no input arrives.
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(file) = picker.result.as_mut().poll(&mut context) else {
+            return;
+        };
+        let kind = picker.kind;
+        self.pending_picker = None;
+        let Some(file) = file else {
+            return;
+        };
+        let path = file.path().display().to_string();
+        match kind {
+            ProjectPicker::Client => {
+                self.ui.client_root = path;
+                self.ui.status = "Cliente selecionado. Escolha o tipo e a geodata.".into();
+            }
+            ProjectPicker::Geodata => {
+                self.ui.open_path = path;
+                self.ui.status = "Geodata selecionada. Abra o projeto quando terminar.".into();
+            }
+        }
     }
 
     fn draw_selection_section(&mut self, ui: &mut egui::Ui, visual_changed: &mut bool) {
@@ -2881,24 +2949,6 @@ fn dialog_directory(value: &str) -> Option<PathBuf> {
             .filter(|parent| parent.is_dir())
             .map(Path::to_path_buf)
     }
-}
-
-fn pick_client_directory(current: &str) -> Option<PathBuf> {
-    let mut dialog = FileDialog::new().set_title("Selecionar cliente Lineage II");
-    if let Some(directory) = dialog_directory(current) {
-        dialog = dialog.set_directory(directory);
-    }
-    dialog.pick_folder()
-}
-
-fn pick_geodata_file(current: &str) -> Option<PathBuf> {
-    let mut dialog = FileDialog::new()
-        .set_title("Selecionar geodata")
-        .add_filter("Geodata (.l2j, .l2g, _conv.dat)", &["l2j", "l2g", "dat"]);
-    if let Some(directory) = dialog_directory(current) {
-        dialog = dialog.set_directory(directory);
-    }
-    dialog.pick_file()
 }
 
 fn layer_is_fully_open(layer: Layer) -> bool {
