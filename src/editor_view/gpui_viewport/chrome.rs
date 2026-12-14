@@ -1,0 +1,459 @@
+use std::time::Duration;
+
+use gpui::{Animation, AnimationExt, AnyElement, Div, SharedString, WindowControlArea};
+
+use super::{style::*, *};
+use crate::editor::EditorTheme;
+
+#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Menu,
+    Help,
+    Dismiss,
+    Open,
+    Save,
+    Undo,
+    Redo,
+    Theme,
+    Textures,
+    Status,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Kind {
+    #[default]
+    Quiet,
+    Secondary,
+    Primary,
+    Selected,
+    Danger,
+}
+
+pub(super) struct Button {
+    id: SharedString,
+    pub(super) action: Command,
+    label: SharedString,
+    icon: Option<Icon>,
+    hint: Option<SharedString>,
+    kind: Kind,
+}
+
+impl Button {
+    pub(super) fn new(
+        id: impl Into<SharedString>,
+        action: Command,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            action,
+            label: label.into(),
+            icon: None,
+            hint: None,
+            kind: Kind::Quiet,
+        }
+    }
+    pub(super) fn style(mut self, kind: Kind) -> Self {
+        self.kind = kind;
+        self
+    }
+    pub(super) fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    pub(super) fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+    pub(super) fn draw(self, view: &View, cx: &mut Context<Workspace>) -> gpui::Stateful<Div> {
+        let p = Palette::from(view.session.ui.theme);
+        let action = self.action;
+        let enabled = view.enabled(action);
+        let (background, foreground, border) = match self.kind {
+            Kind::Quiet => (gpui::rgba(0), p.text, gpui::rgba(0)),
+            Kind::Secondary => (p.panel, p.text, p.line),
+            Kind::Selected => (p.selected, p.text, p.selected),
+            Kind::Primary => (p.text, p.well, p.text),
+            Kind::Danger => (p.panel, p.error, p.line),
+        };
+        let name = self.hint.clone().unwrap_or_else(|| self.label.clone());
+        let mut button = row()
+            .id(self.id)
+            .flex_none()
+            .justify_center()
+            .gap_2()
+            .h(px(32.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(border)
+            .bg(background)
+            .text_color(foreground)
+            .aria_label(name)
+            .when(self.label.is_empty(), |b| b.w(px(32.)))
+            .when(!self.label.is_empty(), |b| b.px_3())
+            .children(self.icon.map(|icon| icon.draw(16.).text_color(foreground)))
+            .when(!self.label.is_empty(), |b| b.child(self.label));
+        if let Some(hint) = self.hint {
+            button = button.on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                this.tooltip(*over, hint.clone(), window, cx)
+            }));
+        }
+        if !enabled {
+            return button.opacity(0.42);
+        }
+        button
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |b| b.border_color(p.gold))
+            .cursor_pointer()
+            .hover(move |b| {
+                if self.kind == Kind::Primary {
+                    b.opacity(0.85)
+                } else {
+                    b.bg(p.hover).border_color(p.selected)
+                }
+            })
+            .active(move |b| b.bg(p.selected).text_color(p.text))
+            .on_click(cx.listener(move |this, _, window, cx| this.execute(action, window, cx)))
+    }
+}
+
+impl View {
+    pub(super) fn enabled(&self, action: Command) -> bool {
+        let ready = self.session.loaded && !self.loading.is_project_loading();
+        match action {
+            Command::Undo => ready && self.session.document.undo_label().is_some(),
+            Command::Redo => ready && self.session.document.redo_label().is_some(),
+            Command::Save => ready,
+            Command::Open => !self.loading.is_busy() && self.pending_picker.is_none(),
+            Command::Textures => ready,
+            _ => true,
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn tooltip(
+        &mut self,
+        over: bool,
+        text: SharedString,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_task = None;
+        if !over {
+            if self.tip.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if self.overlay.is_some() || self.look.is_some() {
+            return;
+        }
+        let at = window.mouse_position();
+        self.hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(380))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.tip = Some((at, text));
+                cx.notify()
+            });
+        }));
+    }
+
+    pub(super) fn execute(&mut self, action: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.view.as_ref().is_ok_and(|view| view.enabled(action)) {
+            return;
+        }
+        let open_menu = self.overlay != Some(Overlay::Menu);
+        self.show(None, cx);
+        let Ok(view) = &mut self.view else { return };
+        match action {
+            Command::Menu => self.overlay = open_menu.then_some(Overlay::Menu),
+            Command::Help => self.overlay = Some(Overlay::Help),
+            Command::Status => self.overlay = Some(Overlay::Status),
+            Command::Dismiss => {}
+            Command::Open => view.apply(EditorAction::OpenProject),
+            Command::Save => {
+                view.apply(EditorAction::Save);
+                self.overlay = Some(Overlay::Status);
+            }
+            Command::Undo => view.apply(EditorAction::Undo),
+            Command::Redo => view.apply(EditorAction::Redo),
+            Command::Theme => {
+                view.session.ui.theme = view.session.ui.theme.toggled();
+                if let Err(error) = view.persist_memory() {
+                    view.session.ui.status = format!("Falha ao guardar o tema: {error}");
+                }
+            }
+            Command::Textures => {
+                view.session.ui.textured_view = !view.session.ui.textured_view;
+                if view.session.ui.textured_view {
+                    view.enable_textured_view();
+                }
+            }
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+}
+
+pub(super) fn header(view: &View, window: &Window, cx: &mut Context<Workspace>) -> Div {
+    let theme = view.session.ui.theme;
+    let p = Palette::from(theme);
+    let wide = window.viewport_size().width > px(1020.);
+    let name = view
+        .session
+        .document
+        .original_path()
+        .and_then(|path| path.file_name())
+        .unwrap_or_default()
+        .to_string_lossy();
+    let modified = view.session.document.has_unsaved_changes();
+    let loaded = view.session.loaded;
+    let controls = [
+        (WindowControlArea::Min, Icon::Min, "Minimizar"),
+        (
+            WindowControlArea::Max,
+            if window.is_maximized() {
+                Icon::Restore
+            } else {
+                Icon::Max
+            },
+            if window.is_maximized() {
+                "Restaurar"
+            } else {
+                "Maximizar"
+            },
+        ),
+        (WindowControlArea::Close, Icon::Close, "Fechar"),
+    ];
+    row()
+        .h(px(54.))
+        .flex_none()
+        .pl_3()
+        .gap_1()
+        .bg(p.bg)
+        .child(
+            div()
+                .pl_2()
+                .text_color(p.gold)
+                .child(Icon::Layers.draw(23.).text_color(p.gold)),
+        )
+        .child(
+            Button::new("menu", Command::Menu, "Geodata Editor")
+                .hint("Menu do aplicativo")
+                .draw(view, cx)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(15.))
+                .child(Icon::Down.draw(13.).text_color(p.muted)),
+        )
+        .when(wide, |b| {
+            b.child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(12.))
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            )
+        })
+        .child(
+            row()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .window_control_area(WindowControlArea::Drag)
+                .when(loaded, |b| {
+                    b.child(divider(p)).child(
+                        div()
+                            .truncate()
+                            .text_color(if modified { p.gold } else { p.text })
+                            .child(format!("{}{}", if modified { "●  " } else { "" }, name)),
+                    )
+                }),
+        )
+        .when(loaded, |b| {
+            b.child(
+                Button::new("open", Command::Open, if wide { "Abrir" } else { "" })
+                    .icon(Icon::Open)
+                    .hint("Abrir projeto  Ctrl+O")
+                    .draw(view, cx),
+            )
+            .child(
+                Button::new("undo", Command::Undo, "")
+                    .icon(Icon::Undo)
+                    .hint("Desfazer  Ctrl+Z")
+                    .draw(view, cx),
+            )
+            .child(
+                Button::new("redo", Command::Redo, "")
+                    .icon(Icon::Redo)
+                    .hint("Refazer  Ctrl+Y")
+                    .draw(view, cx),
+            )
+            .child(
+                Button::new("save", Command::Save, "Salvar")
+                    .style(Kind::Primary)
+                    .icon(Icon::Save)
+                    .hint("Salvar  Ctrl+S")
+                    .draw(view, cx),
+            )
+            .child(divider(p))
+        })
+        .child(
+            Button::new("theme", Command::Theme, "")
+                .icon(if theme == EditorTheme::Dark {
+                    Icon::Sun
+                } else {
+                    Icon::Moon
+                })
+                .hint(format!("Tema {}", theme.toggled().label()))
+                .draw(view, cx),
+        )
+        .child(divider(p))
+        .child(
+            row()
+                .h_full()
+                .children(controls.into_iter().map(|(area, icon, label)| {
+                    row()
+                        .id(label)
+                        .h_full()
+                        .w(px(44.))
+                        .justify_center()
+                        .aria_label(label)
+                        .window_control_area(area)
+                        .hover(move |b| {
+                            if label == "Fechar" {
+                                b.bg(rgb(0xbc3030)).text_color(rgb(0xffffff))
+                            } else {
+                                b.bg(p.hover)
+                            }
+                        })
+                        .on_hover(cx.listener(move |this, over: &bool, w, cx| {
+                            this.tooltip(*over, label.into(), w, cx)
+                        }))
+                        .child(icon.draw(15.).text_color(p.text))
+                })),
+        )
+}
+
+pub(super) fn popup(
+    workspace: &Workspace,
+    view: &View,
+    window: &Window,
+    cx: &mut Context<Workspace>,
+) -> Option<(Bounds<Pixels>, AnyElement)> {
+    let p = Palette::from(view.session.ui.theme);
+    let width = f32::from(window.viewport_size().width);
+    let height = f32::from(window.viewport_size().height);
+    let (x, y, w, h, body) = match workspace.overlay {
+        Some(Overlay::Menu) => {
+            let mut menu = column().p_2();
+            for (group, label, action, icon) in [
+                (
+                    "Projeto",
+                    "Abrir projeto      Ctrl+O",
+                    Command::Open,
+                    Icon::Open,
+                ),
+                (
+                    "Edição",
+                    "Desfazer              Ctrl+Z",
+                    Command::Undo,
+                    Icon::Undo,
+                ),
+                ("Visualização", "Texturas", Command::Textures, Icon::Cube),
+                ("Ajuda", "Controles do editor", Command::Help, Icon::Help),
+            ] {
+                menu = menu
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(group),
+                    )
+                    .child(
+                        Button::new(group, action, label)
+                            .icon(icon)
+                            .draw(view, cx)
+                            .justify_start(),
+                    );
+            }
+            (12., 48., 248., 278., menu)
+        }
+        Some(kind) => {
+            let (title,body)=match kind {
+                Overlay::Help=>("Controles do editor", "W A S D   Mover   ·   Q / E   Descer / subir   ·   Shift   Acelerar\nBotão direito   Girar   ·   Dois botões   Subir / descer\nRoda   Aproximar / afastar   ·   Home   Restaurar câmera\n\nClique   Pincel   ·   Shift + clique   Alternar célula\nShift + arraste   Retângulo   ·   Ctrl + cliques   Faixa\nEsc   Limpar seleção ou fechar painel\n\nCtrl + O   Abrir   ·   Ctrl + S   Salvar   ·   Ctrl + Z / Y   Histórico".to_string()),
+                Overlay::Status=>("Resultado da operação",view.session.ui.status.clone()),
+                Overlay::Menu=>unreachable!(),
+            };
+            let w = 520.;
+            let h = if kind == Overlay::Help { 366. } else { 262. };
+            let dialog = column()
+                .p_5()
+                .size_full()
+                .gap_3()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(17.))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id("message")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .line_height(px(23.))
+                        .child(body),
+                )
+                .child(
+                    row().justify_end().child(
+                        Button::new("dismiss", Command::Dismiss, "Fechar")
+                            .style(Kind::Secondary)
+                            .draw(view, cx),
+                    ),
+                );
+            ((width - w) / 2., (height - h) / 2., w, h, dialog)
+        }
+        None => {
+            let (at, text) = workspace.tip.as_ref()?;
+            let w = (text.chars().count() as f32 * 7.8 + 26.).clamp(90., width.min(580.));
+            let h = 14. + 20. * (text.chars().count() as f32 * 8. / (w - 20.)).ceil();
+            (
+                (f32::from(at.x) + 10.).min(width - w - 6.),
+                (f32::from(at.y) + 19.).min(height - h - 5.),
+                w,
+                h,
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .child(text.clone()),
+            )
+        }
+    };
+    let bounds = Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h)));
+    let body = body
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .h(px(h))
+        .occlude()
+        .bg(p.panel)
+        .border_1()
+        .border_color(p.selected)
+        .shadow_md()
+        .with_animation(
+            "popup",
+            Animation::new(Duration::from_millis(120)),
+            |b, t| b.opacity(0.75 + t * 0.25),
+        );
+    Some((bounds, body.into_any_element()))
+}

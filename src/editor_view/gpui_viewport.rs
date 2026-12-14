@@ -1,4 +1,8 @@
-//! Windows composition proof, sharing the production loader, camera and draw pass.
+//! Single-window editor shell and native viewport routing.
+mod chrome;
+mod style;
+use chrome::{Button, Command, Kind};
+use style::{Icon, MONO, Palette, column, row};
 mod native;
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
@@ -12,7 +16,7 @@ use winit::{dpi::PhysicalSize, keyboard::KeyCode};
 use winsafe::RECT;
 
 use super::{
-    CameraInput, EditorOptions, EditorView, Preview, add, camera_location, scale,
+    CameraInput, EditorAction, EditorOptions, EditorView, Preview, add, camera_location, scale,
     welcome_source_map,
 };
 use crate::{
@@ -27,14 +31,24 @@ pub(super) fn run(options: EditorOptions) -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            if let Err(message) = style::fonts(cx) {
+                result.replace(Some(AppError::InvalidData(message)));
+                cx.quit();
+                return;
+            }
             let bounds = Bounds::centered(None, size(px(1437.), px(900.)), cx);
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(800.), px(560.))),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title("Geodata Editor — GPUI");
+                    window.set_window_title(super::WINDOW_TITLE);
                     cx.new(|cx| Workspace::open(options, window, cx))
                 },
             );
@@ -54,11 +68,14 @@ pub(super) fn run(options: EditorOptions) -> Result<()> {
 enum Overlay {
     Menu,
     Help,
-    Tip,
+    Status,
 }
 
+type View = EditorView<native::Child>;
 struct Workspace {
-    view: Result<EditorView<native::Child>>,
+    view: Result<View>,
+    tip: Option<(Point<Pixels>, gpui::SharedString)>,
+    hover_task: Option<gpui::Task<()>>,
     focus: FocusHandle,
     overlay: Option<Overlay>,
     look: Option<native::Look>,
@@ -112,6 +129,8 @@ impl Workspace {
             view,
             focus,
             overlay: None,
+            tip: None,
+            hover_task: None,
             look: None,
             origin: Point::default(),
         }
@@ -158,12 +177,22 @@ impl Workspace {
 
     fn show(&mut self, overlay: Option<Overlay>, cx: &mut Context<Self>) {
         self.release();
+        self.tip = None;
+        self.hover_task = None;
         self.overlay = overlay;
         cx.notify();
     }
 
     fn key(&mut self, key: &str, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if key == "escape" && self.overlay.is_some() {
+        if down && key == "tab" {
+            if window.modifiers().shift {
+                window.focus_prev(cx)
+            } else {
+                window.focus_next(cx)
+            }
+            return;
+        }
+        if down && key == "escape" && self.overlay.is_some() {
             self.show(None, cx);
             return;
         }
@@ -173,6 +202,20 @@ impl Workspace {
         let Ok(view) = &mut self.view else {
             return;
         };
+        if down && window.modifiers().control {
+            let action = match key {
+                "s" => Command::Save,
+                "o" => Command::Open,
+                "z" => Command::Undo,
+                "y" => Command::Redo,
+                _ => return,
+            };
+            self.execute(action, window, cx);
+            return;
+        }
+        if down && !self.focus.is_focused(window) {
+            return;
+        }
         let code = match key {
             "w" => KeyCode::KeyW,
             "a" => KeyCode::KeyA,
@@ -322,18 +365,26 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x282828))
-            .text_color(rgb(0xe8e8e8))
-            .text_size(px(14.))
-            .track_focus(&self.focus);
         let view = match &mut self.view {
             Ok(view) => view,
-            Err(error) => return root.child(error.to_string()).into_any_element(),
+            Err(error) => {
+                return div()
+                    .size_full()
+                    .bg(rgb(0x282828))
+                    .text_color(rgb(0xf28b82))
+                    .child(error.to_string())
+                    .into_any_element();
+            }
         };
+        let p = Palette::from(view.session.ui.theme);
+        let root = column()
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family("Inter")
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .track_focus(&self.focus);
         view.poll_loading();
         let preview = &mut view.preview;
         if let Some(look) = &self.look {
@@ -362,17 +413,8 @@ impl Render for Workspace {
             preview.source_map.name, cell.x, cell.y, cell.layer, pos[0], pos[1], pos[2]
         );
         let status = view.session.ui.status.clone();
-        let viewport = window.viewport_size();
-        let popup = self.overlay.map(|kind| {
-            let (x, y, w, h, text) = match kind {
-                Overlay::Menu => (8., 38., 212., 46., "Ajuda de navegação"),
-                Overlay::Help => ((f32::from(viewport.width)-420.)/2., (f32::from(viewport.height)-130.)/2., 420., 130., "WASD: mover · Q/E: descer/subir · Home: restaurar câmera. Arraste com o botão direito para olhar ou com os dois para subir e descer. Clique para fechar."),
-                Overlay::Tip => (168., 38., 226., 44., "Alternar texturas do cliente"),
-            };
-            let bounds = Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h)));
-            (bounds, div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).occlude().bg(rgb(0x333333)).p_3().child(text)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.show((kind == Overlay::Menu).then_some(Overlay::Help), cx))))
-        });
+        let view = self.view.as_ref().expect("attached viewport");
+        let popup = chrome::popup(self, view, window, cx);
         let cover = popup.as_ref().map(|(b, _)| *b);
         let this = cx.entity();
         let map = div()
@@ -423,45 +465,18 @@ impl Render for Workspace {
         .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
             this.key(&event.keystroke.key, false, window, cx)
         }))
+        .child(chrome::header(view, window, cx))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(44.))
-                .flex_none()
-                .px_3()
-                .gap_5()
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .text_color(rgb(0xebc785))
-                        .child("Geodata Editor")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.show(Some(Overlay::Menu), cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("textures")
-                        .cursor_pointer()
-                        .child("Texturas")
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if matches!(this.overlay, None | Some(Overlay::Tip)) {
-                                this.show(hovered.then_some(Overlay::Tip), cx);
-                            }
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Ok(view) = &mut this.view {
-                                view.session.ui.textured_view = !view.session.ui.textured_view;
-                                if view.session.ui.textured_view {
-                                    view.enable_textured_view();
-                                }
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(info),
+            row().mx_3().gap_2().h(px(42.)).child(
+                Button::new("textures", Command::Textures, "Texturas")
+                    .icon(Icon::Cube)
+                    .style(if view.session.ui.textured_view {
+                        Kind::Selected
+                    } else {
+                        Kind::Secondary
+                    })
+                    .draw(view, cx),
+            ),
         )
         .child(
             div()
@@ -469,15 +484,24 @@ impl Render for Workspace {
                 .flex_1()
                 .min_h_0()
                 .child(map)
-                .child(div().w(px(352.)).flex_none().p_4().child(status)),
+                .child(column().w(px(352.)).p_4().bg(p.panel).child(status)),
         )
         .child(
-            div()
-                .h(px(36.))
-                .flex_none()
+            row()
                 .px_3()
-                .child("Clique para selecionar · Esc limpa a seleção · Home restaura a câmera"),
+                .h(px(34.))
+                .justify_between()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .child(info)
+                .child(Button::new("status", Command::Status, "Resultado").draw(view, cx)),
         )
+        .when(self.overlay.is_some(), |b| {
+            b.child(div().absolute().size_full().occlude().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.execute(Command::Dismiss, window, cx)),
+            ))
+        })
         .children(popup.map(|(_, element)| element))
         .into_any_element()
     }
