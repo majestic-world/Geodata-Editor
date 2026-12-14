@@ -2,7 +2,7 @@
 //!
 //! Clean blocks are copied straight from the opened file. This preserves old
 //! simple-block low nibbles that GeoEngine ignores, making an unedited export
-//! byte-for-byte identical to its input.
+//! byte-for-byte identical to a valid input. Saving also repairs stale L2G checksums.
 
 use std::{
     collections::BTreeMap,
@@ -328,8 +328,18 @@ pub struct SaveSummary {
 #[derive(Clone, Debug)]
 enum StorageFormat {
     L2j,
-    L2g { header: [u8; 4] },
-    ConvDat { header: [u8; 18] },
+    L2g,
+    ConvDat,
+}
+
+impl StorageFormat {
+    fn header_len(&self) -> usize {
+        match self {
+            Self::L2j => 0,
+            Self::L2g => 4,
+            Self::ConvDat => 18,
+        }
+    }
 }
 
 /// Editable, validated L2J, L2G, or `_conv.dat` file. Saving over the opened
@@ -363,7 +373,8 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let (format, bytes) = decode_storage(path, fs::read(path)?)?;
+        let mut bytes = fs::read(path)?;
+        let format = decode_storage(path, &mut bytes)?;
         let mut document = Self::from_storage_bytes(bytes, format)?;
         document.original_path = Some(path.to_path_buf());
         Ok(document)
@@ -374,7 +385,10 @@ impl Document {
     }
 
     fn from_storage_bytes(original_bytes: Vec<u8>, format: StorageFormat) -> Result<Self> {
-        let mut cursor = Cursor::new(&original_bytes);
+        let mut cursor = Cursor {
+            data: &original_bytes,
+            position: format.header_len(),
+        };
         let mut blocks = Vec::with_capacity(BLOCK_COUNT);
         for index in 0..BLOCK_COUNT {
             let start = cursor.position;
@@ -704,18 +718,22 @@ impl Document {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let body = self.block_bytes()?;
-        encode_storage(&self.format, body, &self.blocks)
-    }
-
-    fn block_bytes(&self) -> Result<Vec<u8>> {
         let mut result = Vec::with_capacity(self.original_bytes.len());
+        let header = &self.original_bytes[..self.format.header_len()];
+        if matches!(self.format, StorageFormat::ConvDat) && self.changed_blocks() != 0 {
+            write_conv_dat_header(&mut result, header, &self.blocks);
+        } else {
+            result.extend_from_slice(header);
+        }
         for state in &self.blocks {
             if state.dirty() {
                 write_editable_block(&mut result, &state.current, &self.format)?;
             } else {
                 result.extend_from_slice(&self.original_bytes[state.bytes.clone()]);
             }
+        }
+        if matches!(self.format, StorageFormat::L2g) {
+            encrypt_l2g(&mut result);
         }
         Ok(result)
     }
@@ -1076,73 +1094,48 @@ impl Document {
     }
 }
 
-const L2G_CHECKSUM: i32 = -2_126_429_781;
+const L2G_CHECKSUM_MASK: i32 = -2_126_429_781;
 
-fn decode_storage(path: &Path, bytes: Vec<u8>) -> Result<(StorageFormat, Vec<u8>)> {
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| AppError::InvalidArgument("geodata file name is not valid Unicode".into()))?
-        .to_ascii_lowercase();
-    if name.ends_with("_conv.dat") {
-        let header: [u8; 18] = bytes
-            .get(..18)
-            .ok_or_else(|| {
-                AppError::InvalidData("Conv DAT header is shorter than 18 bytes".into())
-            })?
-            .try_into()
-            .expect("18-byte slice has a fixed length");
-        return Ok((StorageFormat::ConvDat { header }, bytes[18..].to_vec()));
-    }
-    match path.extension().and_then(|value| value.to_str()) {
-        Some(extension) if extension.eq_ignore_ascii_case("l2j") => Ok((StorageFormat::L2j, bytes)),
-        Some(extension) if extension.eq_ignore_ascii_case("l2g") => {
-            let header: [u8; 4] = bytes
-                .get(..4)
-                .ok_or_else(|| AppError::InvalidData("L2G header is shorter than 4 bytes".into()))?
-                .try_into()
-                .expect("4-byte slice has a fixed length");
-            let mut body = bytes[4..].to_vec();
-            decrypt_l2g_body(header, &mut body);
-            Ok((StorageFormat::L2g { header }, body))
-        }
-        _ => Err(AppError::InvalidArgument(
+fn decode_storage(path: &Path, bytes: &mut [u8]) -> Result<StorageFormat> {
+    let format = [
+        StorageFormat::L2j,
+        StorageFormat::L2g,
+        StorageFormat::ConvDat,
+    ]
+    .into_iter()
+    .find(|format| matches_destination(format, path))
+    .ok_or_else(|| {
+        AppError::InvalidArgument(
             "unsupported geodata format; expected .l2j, .l2g, or _conv.dat".into(),
-        )),
+        )
+    })?;
+    if bytes.len() < format.header_len() {
+        return Err(AppError::InvalidData(format!(
+            "{} header is shorter than {} bytes",
+            format_name(&format),
+            format.header_len()
+        )));
     }
-}
-
-fn encode_storage(
-    format: &StorageFormat,
-    mut body: Vec<u8>,
-    blocks: &[BlockState],
-) -> Result<Vec<u8>> {
-    match format {
-        StorageFormat::L2j => Ok(body),
-        StorageFormat::L2g { header } => {
-            encrypt_l2g_body(*header, &mut body);
-            let mut output = Vec::with_capacity(header.len() + body.len());
-            output.extend_from_slice(header);
-            output.extend_from_slice(&body);
-            Ok(output)
-        }
-        StorageFormat::ConvDat { header } => {
-            let mut output = if blocks.iter().any(BlockState::dirty) {
-                conv_dat_header(*header, blocks)?
-            } else {
-                header.to_vec()
-            };
-            output.extend_from_slice(&body);
-            Ok(output)
+    if matches!(format, StorageFormat::L2g) {
+        // Earlier editor versions kept the old checksum after edits. It still
+        // supplies the correct XOR seed; validate the blocks and repair on save.
+        let (header, body) = bytes
+            .split_first_chunk_mut::<4>()
+            .expect("checked L2G header");
+        let mut key = l2g_key(i32::from_le_bytes(*header) ^ L2G_CHECKSUM_MASK);
+        for byte in body {
+            *byte ^= key;
+            key = *byte;
         }
     }
+    Ok(format)
 }
 
 fn format_name(format: &StorageFormat) -> &'static str {
     match format {
         StorageFormat::L2j => ".l2j",
-        StorageFormat::L2g { .. } => ".l2g",
-        StorageFormat::ConvDat { .. } => "_conv.dat",
+        StorageFormat::L2g => ".l2g",
+        StorageFormat::ConvDat => "_conv.dat",
     }
 }
 
@@ -1152,50 +1145,39 @@ fn matches_destination(format: &StorageFormat, path: &Path) -> bool {
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.eq_ignore_ascii_case("l2j")),
-        StorageFormat::L2g { .. } => path
+        StorageFormat::L2g => path
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.eq_ignore_ascii_case("l2g")),
-        StorageFormat::ConvDat { .. } => path
+        StorageFormat::ConvDat => path
             .file_name()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.to_ascii_lowercase().ends_with("_conv.dat")),
     }
 }
 
-fn decrypt_l2g_body(header: [u8; 4], body: &mut [u8]) {
-    let checksum = L2G_CHECKSUM ^ i32::from_be_bytes(header);
-    if checksum == 0 {
-        return;
-    }
-    let mut key = checksum
-        .to_be_bytes()
-        .into_iter()
-        .fold(0, |key, byte| key ^ byte);
-    for byte in body {
-        let decrypted = *byte ^ key;
-        *byte = decrypted;
-        key = decrypted;
-    }
+fn l2g_key(checksum: i32) -> u8 {
+    checksum.to_le_bytes().into_iter().fold(0, |key, b| key ^ b)
 }
 
-fn encrypt_l2g_body(header: [u8; 4], body: &mut [u8]) {
-    let checksum = L2G_CHECKSUM ^ i32::from_be_bytes(header);
-    if checksum == 0 {
-        return;
-    }
-    let mut key = checksum
-        .to_be_bytes()
-        .into_iter()
-        .fold(0, |key, byte| key ^ byte);
+fn encrypt_l2g(bytes: &mut [u8]) {
+    let (header, body) = bytes
+        .split_first_chunk_mut::<4>()
+        .expect("reserved L2G header");
+    // GeoFileLoader subtracts each decoded Java byte (signed) from a 32-bit int.
+    let checksum = body
+        .iter()
+        .fold(0_i32, |sum, &byte| sum.wrapping_add(i32::from(byte as i8)));
+    *header = (checksum ^ L2G_CHECKSUM_MASK).to_le_bytes();
+    let mut key = l2g_key(checksum);
     for byte in body {
         let plain = *byte;
-        *byte = plain ^ key;
+        *byte ^= key;
         key = plain;
     }
 }
 
-fn conv_dat_header(original: [u8; 18], blocks: &[BlockState]) -> Result<Vec<u8>> {
+fn write_conv_dat_header(header: &mut Vec<u8>, original: &[u8], blocks: &[BlockState]) {
     let mut flat_blocks = 0_i32;
     let mut flat_and_complex_blocks = 0_i32;
     let mut cell_count = 0_i32;
@@ -1214,23 +1196,19 @@ fn conv_dat_header(original: [u8; 18], blocks: &[BlockState]) -> Result<Vec<u8>>
             }
         }
     }
-    let mut header = Vec::with_capacity(18);
     header.extend_from_slice(&original[..2]);
-    write_i16(&mut header, 128);
-    write_i16(&mut header, 16);
-    write_i32(&mut header, cell_count);
-    write_i32(&mut header, flat_and_complex_blocks);
-    write_i32(&mut header, flat_blocks);
-    Ok(header)
+    write_i16(header, 128);
+    write_i16(header, 16);
+    write_i32(header, cell_count);
+    write_i32(header, flat_and_complex_blocks);
+    write_i32(header, flat_blocks);
 }
+
 struct Cursor<'a> {
     data: &'a [u8],
     position: usize,
 }
-impl<'a> Cursor<'a> {
-    const fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
-    }
+impl Cursor<'_> {
     fn read_u8(&mut self, block: usize) -> Result<u8> {
         let value = self.data.get(self.position).copied().ok_or_else(|| {
             AppError::InvalidData(format!(
@@ -1255,8 +1233,8 @@ fn parse_block(
     format: &StorageFormat,
 ) -> Result<EditableBlock> {
     match format {
-        StorageFormat::L2j | StorageFormat::L2g { .. } => parse_standard_block(cursor, index),
-        StorageFormat::ConvDat { .. } => parse_conv_dat_block(cursor, index),
+        StorageFormat::L2j | StorageFormat::L2g => parse_standard_block(cursor, index),
+        StorageFormat::ConvDat => parse_conv_dat_block(cursor, index),
     }
 }
 
@@ -1356,8 +1334,8 @@ fn write_editable_block(
 ) -> Result<()> {
     block.validate(0)?;
     match format {
-        StorageFormat::L2j | StorageFormat::L2g { .. } => write_standard_block(output, block),
-        StorageFormat::ConvDat { .. } => write_conv_dat_block(output, block),
+        StorageFormat::L2j | StorageFormat::L2g => write_standard_block(output, block),
+        StorageFormat::ConvDat => write_conv_dat_block(output, block),
     }
 }
 
@@ -1816,14 +1794,22 @@ mod tests {
         assert_eq!(document.changed_blocks(), 0);
         assert_eq!(document.take_render_changes(), [(0, 0)]);
     }
-    fn l2g_file(body: Vec<u8>) -> Vec<u8> {
-        let header = [0x12, 0x34, 0x56, 0x78];
-        let mut encrypted = body;
-        encrypt_l2g_body(header, &mut encrypted);
-        let mut file = Vec::with_capacity(header.len() + encrypted.len());
-        file.extend_from_slice(&header);
-        file.extend_from_slice(&encrypted);
-        file
+
+    #[test]
+    fn resaving_legacy_l2g_repairs_the_checksum_without_changing_the_blocks() {
+        // Decoded first block: [0, 1, 255]. Signed sum = 0, but the XOR
+        // chain must continue past the first byte even when the seed is zero.
+        let mut legacy = vec![0; 4 + BLOCK_COUNT * 3];
+        legacy[..8].copy_from_slice(&[0xab, 0x41, 0x61, 0x81, 0x20, 1, 254, 255]);
+        let path = temporary_geodata_path("legacy.l2g");
+        fs::write(&path, &legacy).unwrap();
+        let document = Document::open(&path).unwrap();
+        let repaired = document.to_bytes().unwrap();
+        assert_eq!(&repaired[..8], &[0xab, 0x41, 0x41, 0x81, 0, 1, 254, 255]);
+        assert_eq!(&repaired[8..], &legacy[8..]);
+        fs::write(&path, &repaired).unwrap();
+        assert_eq!(Document::open(&path).unwrap().to_bytes().unwrap(), repaired);
+        fs::remove_file(path).unwrap();
     }
 
     fn conv_dat_file(height: i16) -> Vec<u8> {
@@ -1867,7 +1853,13 @@ mod tests {
     fn opens_edits_and_reencrypts_l2g() {
         let path = temporary_geodata_path("geodata-editor.l2g");
         let backup = path.with_extension("l2g.bak");
-        let original = l2g_file(simple_file(32));
+        // 65,536 simple blocks at height 32: checksum 0x00200000, key 0x20.
+        let mut original = Vec::with_capacity(4 + BLOCK_COUNT * 3);
+        original.extend_from_slice(&[0xab, 0x41, 0x61, 0x81]);
+        for _ in 0..BLOCK_COUNT {
+            original.extend_from_slice(&[0, 32, 32]);
+        }
+        original[4] = 0x20;
         fs::write(&path, &original).expect("write L2G");
 
         let mut document = Document::open(&path).expect("open L2G");
@@ -1880,6 +1872,15 @@ mod tests {
         document.save_opened().expect("save L2G");
 
         assert_eq!(fs::read(&backup).expect("read L2G backup"), original);
+        // Check the server's zero remainder independently of the editor decoder.
+        let saved = fs::read(&path).unwrap();
+        let mut remainder = i32::from_le_bytes(saved[..4].try_into().unwrap()) ^ -2_126_429_781;
+        let mut key = (remainder ^ (remainder >> 8) ^ (remainder >> 16) ^ (remainder >> 24)) as u8;
+        for &cipher in &saved[4..] {
+            key ^= cipher;
+            remainder = remainder.wrapping_sub(i32::from(key as i8));
+        }
+        assert_eq!(remainder, 0);
         assert_eq!(
             Document::open(&path)
                 .expect("reopen saved L2G")
@@ -1910,6 +1911,7 @@ mod tests {
 
         let saved = fs::read(&path).expect("read saved Conv DAT");
         assert_eq!(fs::read(&backup).expect("read Conv DAT backup"), original);
+        assert_eq!(&saved[..2], &[20, 20]);
         assert_eq!(i32::from_le_bytes(saved[6..10].try_into().unwrap()), 64);
         assert_eq!(
             i32::from_le_bytes(saved[10..14].try_into().unwrap()),
