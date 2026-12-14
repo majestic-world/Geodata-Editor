@@ -146,36 +146,36 @@ impl<H> EditorView<H> {
         if self.loading.is_busy() || self.pending_picker.is_some() {
             return;
         }
-        let client_text = self.ui.client_root.trim();
+        let client_text = self.session.ui.client_root.trim();
         if client_text.is_empty() {
-            self.ui.status = "Informe a pasta raiz do cliente Lineage II.".into();
+            self.session.ui.status = "Informe a pasta raiz do cliente Lineage II.".into();
             return;
         }
-        let geodata_text = self.ui.open_path.trim();
+        let geodata_text = self.session.ui.open_path.trim();
         if geodata_text.is_empty() {
-            self.ui.status = "Selecione a geodata que será editada.".into();
+            self.session.ui.status = "Selecione a geodata que será editada.".into();
             return;
         }
         let path = PathBuf::from(geodata_text);
         let Some(region) = editor::geodata_region(&path) else {
-            self.ui.status = format!("Nome de geodata inválido: {}", path.display());
+            self.session.ui.status = format!("Nome de geodata inválido: {}", path.display());
             return;
         };
         let settings = ProjectSettings {
             client_root: PathBuf::from(client_text),
             path,
             region,
-            map_type: self.ui.map_type,
-            ui: self.ui.clone(),
+            map_type: self.session.ui.map_type,
+            ui: self.session.ui.clone(),
         };
         let gpu = self.loading_gpu_context();
         match Job::spawn(move || prepare_project(settings, gpu)) {
             Ok(job) => {
                 self.loading.job = Some(ActiveJob::Project(job));
-                self.ui.pending_flavour = None;
-                self.ui.status = "Carregando projeto em segundo plano…".into();
+                self.session.ui.pending_flavour = None;
+                self.session.ui.status = "Carregando projeto em segundo plano…".into();
             }
-            Err(error) => self.ui.status = error,
+            Err(error) => self.session.ui.status = error,
         }
     }
 
@@ -183,15 +183,15 @@ impl<H> EditorView<H> {
         if self.loading.is_busy() || self.textured_scene.is_some() {
             return;
         }
-        if !self.loaded || !self.has_context {
-            self.ui.status =
+        if !self.session.loaded || !self.session.loaded {
+            self.session.ui.status =
                 "Carregue um projeto antes de ativar a visualização texturizada.".into();
-            self.ui.textured_view = false;
+            self.session.ui.textured_view = false;
             return;
         }
         let Some(active) = self.loading.active.as_ref() else {
-            self.ui.status = "Abra novamente o projeto para carregar as texturas.".into();
-            self.ui.textured_view = false;
+            self.session.ui.status = "Abra novamente o projeto para carregar as texturas.".into();
+            self.session.ui.textured_view = false;
             return;
         };
         let client_root = active.client_root.clone();
@@ -205,11 +205,12 @@ impl<H> EditorView<H> {
         }) {
             Ok(job) => {
                 self.loading.job = Some(ActiveJob::Visual(job));
-                self.ui.status = "Carregando visualização texturizada em segundo plano…".into();
+                self.session.ui.status =
+                    "Carregando visualização texturizada em segundo plano…".into();
             }
             Err(error) => {
-                self.ui.textured_view = false;
-                self.ui.status = error;
+                self.session.ui.textured_view = false;
+                self.session.ui.status = error;
             }
         }
     }
@@ -221,65 +222,64 @@ impl<H> EditorView<H> {
         match completion {
             Completion::Project(ProjectOutcome::Ready(project)) => {
                 let project = *project;
-                self.document = project.document;
+                self.session.document = project.document;
                 self.preview.source_map = project.source_map;
                 self.preview.collision_meshes = project.collision_meshes;
                 self.overlays = project.overlays;
                 self.textured_scene = project.textured_scene;
                 self.loading.active = Some(project.active);
                 self.package_count = project.package_count;
-                self.max_layer_count = project.max_layer_count;
-                self.ui.visible_layer = project.visible_layer;
-                self.ui.selected.layer = project.visible_layer;
-                self.ui.selection.clear();
-                self.ui.selection_hidden = false;
-                self.ui.rectangle_start = None;
-                self.ui.line_start = None;
-                self.ui.pending_plain_selection = false;
-                self.ui.height_input_address = None;
-                self.ui.pending_flavour = None;
-                self.loaded = true;
-                self.has_context = true;
+                self.session.max_layer_count = project.max_layer_count;
+                self.session.ui.visible_layer = project.visible_layer;
+                self.session.ui.selected.layer = project.visible_layer;
+                self.session.ui.selection.clear();
+                self.session.ui.selection_hidden = false;
+                self.session.ui.rectangle_start = None;
+                self.session.ui.line_start = None;
+                self.session.ui.pending_plain_selection = false;
+                self.session.ui.height_input_address = None;
+                self.session.ui.pending_flavour = None;
+                self.session.loaded = true;
                 self.preview.camera.reset(self.preview.source_map.bounds);
-                self.ui.status = project.status;
+                self.session.ui.status = project.status;
                 if project.visual_failed {
-                    self.ui.textured_view = false;
+                    self.session.ui.textured_view = false;
                 }
                 // Initial overlays are already GPU-ready. Only changes made to
                 // display filters during loading need reconciliation here.
                 self.refresh_editor_meshes();
-                if self.ui.textured_view && self.textured_scene.is_none() {
+                if self.session.ui.textured_view && self.textured_scene.is_none() {
                     self.enable_textured_view();
                 }
             }
             Completion::Project(ProjectOutcome::Prompt(settings, pending)) => {
                 // The existing confirmation changes map_type and reopens. Keep
                 // its form tied to the request that produced this question.
-                self.ui.client_root = settings.client_root.to_string_lossy().into_owned();
-                self.ui.open_path = settings.path.to_string_lossy().into_owned();
-                self.ui.map_type = settings.map_type;
-                self.ui.status = pending.question();
-                self.ui.pending_flavour = Some(pending);
+                self.session.ui.client_root = settings.client_root.to_string_lossy().into_owned();
+                self.session.ui.open_path = settings.path.to_string_lossy().into_owned();
+                self.session.ui.map_type = settings.map_type;
+                self.session.ui.status = pending.question();
+                self.session.ui.pending_flavour = Some(pending);
             }
-            Completion::Project(ProjectOutcome::Error(error)) => self.ui.status = error,
+            Completion::Project(ProjectOutcome::Error(error)) => self.session.ui.status = error,
             Completion::Visual(Ok(visual)) => {
                 self.textured_scene = Some(visual.scene);
                 // Do not turn the toggle back on if it was disabled while the
                 // job ran: the result remains cached for the next activation.
-                self.ui.status = format!(
+                self.session.ui.status = format!(
                     "Visualização texturizada carregada: {} lote(s).",
                     visual.batch_count
                 );
             }
             Completion::Visual(Err(error)) => {
-                self.ui.textured_view = false;
-                self.ui.status = error;
+                self.session.ui.textured_view = false;
+                self.session.ui.status = error;
             }
             Completion::Disconnected(error) => {
                 if self.textured_scene.is_none() {
-                    self.ui.textured_view = false;
+                    self.session.ui.textured_view = false;
                 }
-                self.ui.status = error;
+                self.session.ui.status = error;
             }
         }
     }

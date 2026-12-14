@@ -36,6 +36,8 @@ use crate::{
 mod frame_probe;
 mod loading;
 mod overlays;
+mod session;
+use session::EditorSession;
 
 #[cfg(all(windows, feature = "gpui-viewport"))]
 mod gpui_viewport;
@@ -257,6 +259,7 @@ struct Preview {
 }
 
 struct LegacyHost {
+    last_cursor: Option<PhysicalPosition<f64>>,
     window: Arc<Window>,
     egui_context: egui::Context,
     egui_state: egui_winit::State,
@@ -303,6 +306,7 @@ impl LegacyHost {
         );
         Ok((
             Self {
+                last_cursor: None,
                 window,
                 egui_context,
                 egui_state,
@@ -605,14 +609,9 @@ struct EditorView<H = LegacyHost> {
     preview: Preview,
     probe: Option<frame_probe::FrameProbe>,
     host: H,
-    document: Document,
-    loaded: bool,
-    has_context: bool,
+    session: EditorSession,
     package_count: usize,
-    max_layer_count: usize,
-    /// Logical viewport bounds; rendering and picking use the same rectangle.
-    viewport: egui::Rect,
-    ui: EditorUi,
+    viewport: Viewport,
     overlays: overlays::OverlayMeshes,
     loading: loading::LoadingState,
     pending_picker: Option<PendingPicker>,
@@ -679,7 +678,6 @@ struct EditorUi {
     height_input: i32,
     height_input_address: Option<LayerAddress>,
     keyboard_height_adjust: bool,
-    last_cursor: Option<PhysicalPosition<f64>>,
     status: String,
 }
 
@@ -916,25 +914,20 @@ impl<H> EditorView<H> {
         } else {
             ui.status = "Informe o cliente e a geodata para carregar o projeto.".into();
         }
-        let max_layer_count = document.max_layer_count().max(1);
         let overlays = overlays::OverlayMeshes::new(&preview.device);
         let mut view = Self {
             preview,
             host,
             probe: frame_probe::FrameProbe::requested(),
-            document,
-            loaded,
-            has_context: loaded,
+            session: EditorSession::new(document, loaded, ui),
             package_count,
-            max_layer_count,
-            viewport: egui::Rect::NOTHING,
-            ui,
+            viewport: Viewport::default(),
             overlays,
             loading: loading::LoadingState::default(),
             pending_picker: None,
             textured_scene: None,
         };
-        if view.loaded && view.has_context {
+        if view.session.loaded {
             view.refresh_editor_meshes();
             let _ = view.persist_memory();
         }
@@ -945,15 +938,14 @@ impl<H> EditorView<H> {
 impl EditorView {
     fn input(&mut self, event: WindowEvent, canvas_input: bool) {
         if let WindowEvent::CursorMoved { position, .. } = &event {
-            self.ui.last_cursor = Some(*position);
+            self.host.last_cursor = Some(*position);
         }
         if let WindowEvent::KeyboardInput { event: key, .. } = &event {
             if key.state == ElementState::Pressed {
                 if let PhysicalKey::Code(code) = key.physical_key {
                     if canvas_input
-                        && self.ui.keyboard_height_adjust
-                        && self.loaded
-                        && self.has_context
+                        && self.session.ui.keyboard_height_adjust
+                        && self.session.loaded
                         && !self.loading.is_project_loading()
                     {
                         let delta = match code {
@@ -962,12 +954,14 @@ impl EditorView {
                             _ => None,
                         };
                         if let Some(delta) = delta {
-                            self.sync_height_input();
-                            self.apply_height(self.ui.height_input.saturating_add(delta));
+                            self.session.sync_height_input();
+                            self.apply(EditorAction::SetHeight(
+                                self.session.ui.height_input.saturating_add(delta),
+                            ));
                         }
                     }
                     if code == KeyCode::Escape && !key.repeat {
-                        self.clear_active_selection();
+                        self.session.clear_active_selection();
                     }
                     if !key.repeat {
                         let ctrl = self.preview.input.pressed.contains(&KeyCode::ControlLeft)
@@ -994,8 +988,8 @@ impl EditorView {
             }
         ) && self.preview.input.left_pressed
         {
-            self.ui.pending_plain_selection = false;
-            self.ui.rectangle_start = None;
+            self.session.ui.pending_plain_selection = false;
+            self.session.ui.rectangle_start = None;
         }
         if !canvas_input
             && matches!(
@@ -1007,12 +1001,11 @@ impl EditorView {
                 }
             )
         {
-            self.ui.pending_plain_selection = false;
-            self.ui.rectangle_start = None;
+            self.session.ui.pending_plain_selection = false;
+            self.session.ui.rectangle_start = None;
         }
         if canvas_input
-            && self.loaded
-            && self.has_context
+            && self.session.loaded
             && !self.loading.is_project_loading()
             && !self.preview.input.uses_left_for_vertical_navigation()
         {
@@ -1028,41 +1021,42 @@ impl EditorView {
                     || self.preview.input.pressed.contains(&KeyCode::ControlRight);
                 match state {
                     ElementState::Pressed if ctrl => {
-                        self.ui.pending_plain_selection = false;
+                        self.session.ui.pending_plain_selection = false;
                         if let Some(cell) = self.pick() {
-                            self.select_line_endpoint(cell);
+                            self.session.select_line_endpoint(cell);
                         } else {
-                            self.ui.status = "Nenhuma célula L2J foi atingida para a linha.".into();
+                            self.session.ui.status =
+                                "Nenhuma célula L2J foi atingida para a linha.".into();
                         }
                     }
                     ElementState::Pressed if shift => {
-                        self.ui.pending_plain_selection = false;
-                        self.ui.line_start = None;
-                        self.ui.rectangle_start = self.pick();
+                        self.session.ui.pending_plain_selection = false;
+                        self.session.ui.line_start = None;
+                        self.session.ui.rectangle_start = self.pick();
                     }
                     ElementState::Pressed => {
                         // Resolve a normal click on release. If the right
                         // button joins first, the pending selection is
                         // cancelled and the same drag becomes vertical camera
                         // navigation without changing the edited cell.
-                        self.ui.pending_plain_selection = true;
+                        self.session.ui.pending_plain_selection = true;
                     }
                     ElementState::Released => {
                         let pending_plain_selection =
-                            std::mem::take(&mut self.ui.pending_plain_selection);
+                            std::mem::take(&mut self.session.ui.pending_plain_selection);
                         if let (Some(start), Some(end)) =
-                            (self.ui.rectangle_start.take(), self.pick())
+                            (self.session.ui.rectangle_start.take(), self.pick())
                         {
                             if start == end {
-                                self.toggle_selection(end);
+                                self.session.toggle_selection(end);
                             } else {
-                                self.select_rectangle(start, end);
+                                self.session.select_rectangle(start, end);
                             }
                         } else if pending_plain_selection {
                             if let Some(cell) = self.pick() {
-                                self.select_brush_area(cell);
+                                self.session.select_brush_area(cell);
                             } else {
-                                self.ui.status = "Nenhuma célula L2J foi atingida. Aponte a câmera para a superfície e tente novamente.".into();
+                                self.session.ui.status = "Nenhuma célula L2J foi atingida. Aponte a câmera para a superfície e tente novamente.".into();
                             }
                         }
                     }
@@ -1085,7 +1079,7 @@ impl EditorView {
             .take_egui_input(self.host.window.as_ref());
         let context = self.host.egui_context.clone();
         let full_output = context.run(raw_input, |context| self.draw_ui(context));
-        if self.loaded && self.overlays.needs_icons(&self.ui) {
+        if self.session.loaded && self.overlays.needs_icons(&self.session.ui) {
             self.refresh_editor_meshes();
         }
         let viewport = viewport_pixels(
@@ -1143,9 +1137,12 @@ impl<H> EditorView<H> {
         &'a mut self,
         encoder: &'a mut wgpu::CommandEncoder,
         view: &'a wgpu::TextureView,
-        viewport: egui::Rect,
+        viewport: Viewport,
         paint_ui: impl FnOnce(&'a H, &mut wgpu::RenderPass<'a>),
     ) {
+        if self.session.overlay_dirty {
+            self.refresh_editor_meshes();
+        }
         self.sweep(viewport);
         let uniform = CameraUniform::new(
             self.preview
@@ -1158,7 +1155,7 @@ impl<H> EditorView<H> {
             0,
             bytemuck::bytes_of(&uniform),
         );
-        if self.ui.textured_view {
+        if self.session.ui.textured_view {
             if let Some(scene) = &mut self.textured_scene {
                 scene.update_view(&uniform.view_projection, self.preview.camera.forward());
             }
@@ -1195,15 +1192,15 @@ impl<H> EditorView<H> {
                 0.0,
                 1.0,
             );
-            if self.has_context {
-                match (self.ui.textured_view, &self.textured_scene) {
+            if self.session.loaded {
+                match (self.session.ui.textured_view, &self.textured_scene) {
                     (true, Some(scene)) => {
                         scene.draw(&mut pass, &self.preview.camera_bind_group);
                     }
                     _ => self.preview.draw_collision_meshes(&mut pass, false),
                 }
             }
-            let blocks_visible = self.loaded && self.has_context && !self.ui.hide_all_blocks;
+            let blocks_visible = self.session.loaded && !self.session.ui.hide_all_blocks;
             if blocks_visible {
                 self.overlays.draw_geodata(
                     &mut pass,
@@ -1213,7 +1210,7 @@ impl<H> EditorView<H> {
                 );
                 // The selected cells already use yellow in the base geodata
                 // mesh. Draw only their NSWE glyphs over that same surface.
-                if self.ui.show_nswe_icons {
+                if self.session.ui.show_nswe_icons {
                     self.overlays.draw_icons(
                         &mut pass,
                         &self.preview.nswe_icon_pipeline,
@@ -1223,7 +1220,7 @@ impl<H> EditorView<H> {
                 }
             }
             if self.preview.ui.wireframe {
-                if self.has_context {
+                if self.session.loaded {
                     self.preview.draw_collision_meshes(&mut pass, true);
                 }
                 if blocks_visible {
@@ -1256,7 +1253,7 @@ impl EditorView {
             .exact_height(30.0)
             .frame(
                 egui::Frame::none()
-                    .fill(theme_extreme_bg(self.ui.theme))
+                    .fill(theme_extreme_bg(self.session.ui.theme))
                     .inner_margin(egui::Margin::symmetric(12.0, 2.0)),
             )
             .show(context, |ui| self.draw_editor_menu(ui, &mut action));
@@ -1264,7 +1261,7 @@ impl EditorView {
             .exact_height(46.0)
             .frame(
                 egui::Frame::side_top_panel(&context.style())
-                    .fill(chrome::toolbar_background(self.ui.theme)),
+                    .fill(chrome::toolbar_background(self.session.ui.theme)),
             )
             .show(context, |ui| self.draw_editor_toolbar(ui, &mut action));
         egui::TopBottomPanel::bottom("editor_status")
@@ -1287,14 +1284,14 @@ impl EditorView {
                         ui.painter(),
                         rect,
                         Icon::Layers,
-                        theme_accent(self.ui.theme),
+                        theme_accent(self.session.ui.theme),
                     );
                     ui.label(egui::RichText::new("Detalhes").strong());
                 });
                 let line = ui.available_rect_before_wrap();
                 ui.painter().line_segment(
                     [line.left_top(), line.left_top() + egui::vec2(88.0, 0.0)],
-                    egui::Stroke::new(2.0_f32, theme_accent(self.ui.theme)),
+                    egui::Stroke::new(2.0_f32, theme_accent(self.session.ui.theme)),
                 );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
@@ -1307,7 +1304,7 @@ impl EditorView {
             .exact_height(36.0)
             .frame(
                 egui::Frame::side_top_panel(&context.style())
-                    .fill(chrome::toolbar_background(self.ui.theme)),
+                    .fill(chrome::toolbar_background(self.session.ui.theme)),
             )
             .show(context, |ui| {
                 egui::ScrollArea::horizontal()
@@ -1333,11 +1330,21 @@ impl EditorView {
                             .on_hover_text("Exibir as arestas da geometria");
                             chrome::toggle(ui, Icon::Eye, "Culling", &mut self.preview.ui.culling)
                                 .on_hover_text("Ocultar faces voltadas para trás");
-                            chrome::toggle(ui, Icon::Compass, "NSWE", &mut self.ui.show_nswe_icons)
-                                .on_hover_text("Exibir direções de passagem nas células");
-                            if chrome::toggle(ui, Icon::Grid, "Textura", &mut self.ui.textured_view)
-                                .changed()
-                                && self.ui.textured_view
+                            chrome::toggle(
+                                ui,
+                                Icon::Compass,
+                                "NSWE",
+                                &mut self.session.ui.show_nswe_icons,
+                            )
+                            .on_hover_text("Exibir direções de passagem nas células");
+                            if chrome::toggle(
+                                ui,
+                                Icon::Grid,
+                                "Textura",
+                                &mut self.session.ui.textured_view,
+                            )
+                            .changed()
+                                && self.session.ui.textured_view
                                 && self.textured_scene.is_none()
                             {
                                 self.enable_textured_view();
@@ -1345,19 +1352,25 @@ impl EditorView {
                         });
                     });
             });
-        self.viewport = context.available_rect();
-        if !self.loaded {
+        let rect = context.available_rect();
+        self.viewport = Viewport {
+            x: rect.left(),
+            y: rect.top(),
+            w: rect.width(),
+            h: rect.height(),
+        };
+        if !self.session.loaded {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
                 .show(context, |ui| {
-                    if chrome::empty_viewport(ui, self.ui.theme) {
+                    if chrome::empty_viewport(ui, self.session.ui.theme) {
                         action = EditorAction::OpenProject;
                     }
                 });
         }
         self.draw_flavour_prompt(context, &mut action);
         self.apply(action);
-        if visual_changed && self.loaded && self.has_context {
+        if visual_changed && self.session.loaded {
             self.refresh_editor_meshes();
         }
     }
@@ -1367,7 +1380,7 @@ impl EditorView {
             ui.label(
                 egui::RichText::new("GE")
                     .strong()
-                    .color(theme_accent(self.ui.theme)),
+                    .color(theme_accent(self.session.ui.theme)),
             );
             ui.separator();
             ui.menu_button("Projeto", |ui| {
@@ -1377,7 +1390,7 @@ impl EditorView {
                 }
                 if ui
                     .add_enabled(
-                        self.loaded,
+                        self.session.loaded,
                         egui::Button::new("Salvar               Ctrl+S"),
                     )
                     .clicked()
@@ -1388,14 +1401,20 @@ impl EditorView {
             });
             ui.menu_button("Edição", |ui| {
                 if ui
-                    .add_enabled(self.loaded, egui::Button::new("Desfazer     Ctrl+Z"))
+                    .add_enabled(
+                        self.session.loaded,
+                        egui::Button::new("Desfazer     Ctrl+Z"),
+                    )
                     .clicked()
                 {
                     *action = EditorAction::Undo;
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(self.loaded, egui::Button::new("Refazer       Ctrl+Y"))
+                    .add_enabled(
+                        self.session.loaded,
+                        egui::Button::new("Refazer       Ctrl+Y"),
+                    )
                     .clicked()
                 {
                     *action = EditorAction::Redo;
@@ -1405,11 +1424,11 @@ impl EditorView {
             ui.menu_button("Visualização", |ui| {
                 ui.checkbox(&mut self.preview.ui.wireframe, "Wireframe");
                 ui.checkbox(&mut self.preview.ui.culling, "Culling");
-                ui.checkbox(&mut self.ui.show_nswe_icons, "Direções NSWE");
+                ui.checkbox(&mut self.session.ui.show_nswe_icons, "Direções NSWE");
                 if ui
-                    .checkbox(&mut self.ui.textured_view, "Texturas do cliente")
+                    .checkbox(&mut self.session.ui.textured_view, "Texturas do cliente")
                     .changed()
-                    && self.ui.textured_view
+                    && self.session.ui.textured_view
                     && self.textured_scene.is_none()
                 {
                     self.enable_textured_view();
@@ -1448,7 +1467,7 @@ impl EditorView {
     /// becomes visible on Windows, which freezes the editor behind a prompt
     /// nobody can see.
     fn draw_flavour_prompt(&mut self, context: &egui::Context, action: &mut EditorAction) {
-        let Some(pending) = self.ui.pending_flavour.clone() else {
+        let Some(pending) = self.session.ui.pending_flavour.clone() else {
             return;
         };
         egui::Window::new("Mapa não encontrado")
@@ -1465,13 +1484,13 @@ impl EditorView {
                         .on_hover_text("Troca o tipo de mapa e carrega o projeto.")
                         .clicked()
                     {
-                        self.ui.map_type = pending.available_type;
-                        self.ui.pending_flavour = None;
+                        self.session.ui.map_type = pending.available_type;
+                        self.session.ui.pending_flavour = None;
                         *action = EditorAction::OpenProject;
                     }
                     if ui.button("Cancelar").clicked() {
-                        self.ui.pending_flavour = None;
-                        self.ui.status = format!(
+                        self.session.ui.pending_flavour = None;
+                        self.session.ui.status = format!(
                             "O mapa {} não existe no cliente informado.",
                             pending.missing
                         );
@@ -1488,35 +1507,41 @@ impl EditorView {
             {
                 *action = EditorAction::OpenProject;
             }
-            ui.add_enabled_ui(self.loaded && !self.loading.is_project_loading(), |ui| {
-                if chrome::icon_button(ui, Icon::Save, "Salvar", false)
-                    .on_hover_text("Salvar geodata · Ctrl+S")
-                    .clicked()
-                {
-                    *action = EditorAction::Save;
-                }
-            });
+            ui.add_enabled_ui(
+                self.session.loaded && !self.loading.is_project_loading(),
+                |ui| {
+                    if chrome::icon_button(ui, Icon::Save, "Salvar", false)
+                        .on_hover_text("Salvar geodata · Ctrl+S")
+                        .clicked()
+                    {
+                        *action = EditorAction::Save;
+                    }
+                },
+            );
             ui.separator();
-            ui.add_enabled_ui(self.loaded && !self.loading.is_project_loading(), |ui| {
-                if chrome::icon_button(ui, Icon::Undo, "", false)
-                    .on_hover_text("Desfazer · Ctrl+Z")
-                    .clicked()
-                {
-                    *action = EditorAction::Undo;
-                }
-                if chrome::icon_button(ui, Icon::Redo, "", false)
-                    .on_hover_text("Refazer · Ctrl+Y")
-                    .clicked()
-                {
-                    *action = EditorAction::Redo;
-                }
-            });
+            ui.add_enabled_ui(
+                self.session.loaded && !self.loading.is_project_loading(),
+                |ui| {
+                    if chrome::icon_button(ui, Icon::Undo, "", false)
+                        .on_hover_text("Desfazer · Ctrl+Z")
+                        .clicked()
+                    {
+                        *action = EditorAction::Undo;
+                    }
+                    if chrome::icon_button(ui, Icon::Redo, "", false)
+                        .on_hover_text("Refazer · Ctrl+Y")
+                        .clicked()
+                    {
+                        *action = EditorAction::Redo;
+                    }
+                },
+            );
             ui.separator();
             if self.loading.is_busy() {
                 ui.spinner();
                 ui.label("Carregando...");
             }
-            let name = if self.loaded {
+            let name = if self.session.loaded {
                 self.preview.source_map.name.as_str()
             } else {
                 "Nenhum projeto aberto"
@@ -1524,14 +1549,20 @@ impl EditorView {
             ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate(true));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!self.loading.is_busy(), |ui| {
-                    if chrome::icon_button(ui, Icon::Sun, self.ui.theme.toggled().label(), false)
-                        .on_hover_text("Alternar tema do editor")
-                        .clicked()
+                    if chrome::icon_button(
+                        ui,
+                        Icon::Sun,
+                        self.session.ui.theme.toggled().label(),
+                        false,
+                    )
+                    .on_hover_text("Alternar tema do editor")
+                    .clicked()
                     {
-                        self.ui.theme = self.ui.theme.toggled();
-                        apply_editor_theme(ui.ctx(), self.ui.theme);
+                        self.session.ui.theme = self.session.ui.theme.toggled();
+                        apply_editor_theme(ui.ctx(), self.session.ui.theme);
                         if let Err(error) = self.persist_memory() {
-                            self.ui
+                            self.session
+                                .ui
                                 .status
                                 .push_str(&format!(" Aviso: memória não salva: {error}"));
                         }
@@ -1549,42 +1580,45 @@ impl EditorView {
     ) {
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(if self.loaded && self.has_context {
+            egui::RichText::new(if self.session.loaded {
                 "Projeto aberto"
             } else {
                 "Aguardando projeto"
             })
             .small()
-            .color(if self.loaded && self.has_context {
-                theme_success_color(self.ui.theme)
+            .color(if self.session.loaded {
+                theme_success_color(self.session.ui.theme)
             } else {
-                theme_muted_color(self.ui.theme)
+                theme_muted_color(self.session.ui.theme)
             }),
         );
         ui.separator();
 
         ui.add_enabled_ui(
             !self.loading.is_busy()
-                && self.ui.pending_flavour.is_none()
+                && self.session.ui.pending_flavour.is_none()
                 && self.pending_picker.is_none(),
             |ui| {
-                inspector_section(ui, "Projeto", !self.loaded, |ui| {
+                inspector_section(ui, "Projeto", !self.session.loaded, |ui| {
                     self.draw_project_section(ui, action)
                 });
             },
         );
-        ui.add_enabled_ui(self.loaded && !self.loading.is_project_loading(), |ui| {
-            inspector_section(ui, "Seleção", true, |ui| {
-                self.draw_selection_section(ui, visual_changed)
-            });
-            inspector_section(ui, "Passabilidade", true, |ui| {
-                self.draw_passability_section(ui, action, visual_changed)
-            });
-            inspector_section(ui, "Bloco", false, |ui| self.draw_block_section(ui, action));
-            inspector_section(ui, "Visualização", false, |ui| {
-                self.draw_visualization_section(ui, visual_changed)
-            });
-        });
+        ui.add_enabled_ui(
+            self.session.loaded && !self.loading.is_project_loading(),
+            |ui| {
+                inspector_section(ui, "Seleção", true, |ui| {
+                    self.draw_selection_section(ui, visual_changed)
+                });
+                inspector_section(ui, "Passabilidade", true, |ui| {
+                    self.draw_passability_section(ui, action, visual_changed)
+                });
+                inspector_section(ui, "Bloco", false, |ui| self.draw_block_section(ui, action));
+                inspector_section(ui, "Visualização", false, |ui| {
+                    self.draw_visualization_section(ui, visual_changed)
+                });
+            },
+        );
     }
 
     fn draw_project_section(&mut self, ui: &mut egui::Ui, action: &mut EditorAction) {
@@ -1596,17 +1630,21 @@ impl EditorView {
         });
         selected_path_label(
             ui,
-            &self.ui.client_root,
+            &self.session.ui.client_root,
             "Nenhuma pasta de cliente selecionada.",
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Tipo");
             egui::ComboBox::from_id_source("editor_map_type")
-                .selected_text(self.ui.map_type.label())
+                .selected_text(self.session.ui.map_type.label())
                 .show_ui(ui, |ui| {
                     for map_type in MapType::ALL {
-                        ui.selectable_value(&mut self.ui.map_type, map_type, map_type.label());
+                        ui.selectable_value(
+                            &mut self.session.ui.map_type,
+                            map_type,
+                            map_type.label(),
+                        );
                     }
                 });
         });
@@ -1617,9 +1655,13 @@ impl EditorView {
                 self.start_project_picker(ProjectPicker::Geodata);
             }
         });
-        selected_path_label(ui, &self.ui.open_path, "Nenhuma geodata selecionada.");
+        selected_path_label(
+            ui,
+            &self.session.ui.open_path,
+            "Nenhuma geodata selecionada.",
+        );
         ui.add_space(4.0);
-        match self.map_package() {
+        match self.session.map_package() {
             Some(package) => {
                 ui.small(format!("Mapa do cliente: Maps/{package}.unr"));
             }
@@ -1644,13 +1686,13 @@ impl EditorView {
         let (dialog, current) = match kind {
             ProjectPicker::Client => (
                 dialog.set_title("Selecionar cliente Lineage II"),
-                &self.ui.client_root,
+                &self.session.ui.client_root,
             ),
             ProjectPicker::Geodata => (
                 dialog
                     .set_title("Selecionar geodata")
                     .add_filter("Geodata (.l2j, .l2g, _conv.dat)", &["l2j", "l2g", "dat"]),
-                &self.ui.open_path,
+                &self.session.ui.open_path,
             ),
         };
         let dialog = match dialog_directory(current) {
@@ -1684,12 +1726,13 @@ impl EditorView {
         let path = file.path().display().to_string();
         match kind {
             ProjectPicker::Client => {
-                self.ui.client_root = path;
-                self.ui.status = "Cliente selecionado. Escolha o tipo e a geodata.".into();
+                self.session.ui.client_root = path;
+                self.session.ui.status = "Cliente selecionado. Escolha o tipo e a geodata.".into();
             }
             ProjectPicker::Geodata => {
-                self.ui.open_path = path;
-                self.ui.status = "Geodata selecionada. Abra o projeto quando terminar.".into();
+                self.session.ui.open_path = path;
+                self.session.ui.status =
+                    "Geodata selecionada. Abra o projeto quando terminar.".into();
             }
         }
     }
@@ -1701,39 +1744,47 @@ impl EditorView {
             .show(ui, |ui| {
                 ui.label("Geo X");
                 *visual_changed |= ui
-                    .add(egui::DragValue::new(&mut self.ui.selected.x).clamp_range(0..=2047))
+                    .add(
+                        egui::DragValue::new(&mut self.session.ui.selected.x).clamp_range(0..=2047),
+                    )
                     .changed();
                 ui.end_row();
                 ui.label("Geo Y");
                 *visual_changed |= ui
-                    .add(egui::DragValue::new(&mut self.ui.selected.y).clamp_range(0..=2047))
+                    .add(
+                        egui::DragValue::new(&mut self.session.ui.selected.y).clamp_range(0..=2047),
+                    )
                     .changed();
                 ui.end_row();
                 ui.label("Camada");
-                self.ui.visible_layer = self
+                self.session.ui.visible_layer = self
+                    .session
                     .ui
                     .visible_layer
-                    .min(self.max_layer_count.saturating_sub(1));
-                let previous_layer = self.ui.visible_layer;
+                    .min(self.session.max_layer_count.saturating_sub(1));
+                let previous_layer = self.session.ui.visible_layer;
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_source("editor_layer_picker")
-                        .selected_text(format!("L{}", self.ui.visible_layer))
+                        .selected_text(format!("L{}", self.session.ui.visible_layer))
                         .show_ui(ui, |ui| {
-                            for layer in 0..self.max_layer_count {
+                            for layer in 0..self.session.max_layer_count {
                                 ui.selectable_value(
-                                    &mut self.ui.visible_layer,
+                                    &mut self.session.ui.visible_layer,
                                     layer,
                                     format!("L{layer}"),
                                 );
                             }
                         });
                     *visual_changed |= ui
-                        .checkbox(&mut self.ui.show_selected_layer_only, "Só selecionada")
+                        .checkbox(
+                            &mut self.session.ui.show_selected_layer_only,
+                            "Só selecionada",
+                        )
                         .changed();
                 });
-                *visual_changed |= self.ui.visible_layer != previous_layer;
+                *visual_changed |= self.session.ui.visible_layer != previous_layer;
             });
-        self.ui.selected.layer = self.ui.visible_layer;
+        self.session.ui.selected.layer = self.session.ui.visible_layer;
         ui.add_space(4.0);
         egui::Grid::new("editor_selection_brush")
             .num_columns(2)
@@ -1741,47 +1792,56 @@ impl EditorView {
             .show(ui, |ui| {
                 ui.label("Pincel X");
                 ui.add(
-                    egui::DragValue::new(&mut self.ui.brush_width)
+                    egui::DragValue::new(&mut self.session.ui.brush_width)
                         .clamp_range(1..=256)
                         .speed(1),
                 );
                 ui.end_row();
                 ui.label("Pincel Y");
                 ui.add(
-                    egui::DragValue::new(&mut self.ui.brush_height)
+                    egui::DragValue::new(&mut self.session.ui.brush_height)
                         .clamp_range(1..=256)
                         .speed(1),
                 );
                 ui.end_row();
                 ui.label("Origem");
                 egui::ComboBox::from_id_source("editor_brush_anchor")
-                    .selected_text(self.ui.brush_anchor.label())
+                    .selected_text(self.session.ui.brush_anchor.label())
                     .show_ui(ui, |ui| {
                         for anchor in [BrushAnchor::Left, BrushAnchor::Center, BrushAnchor::Right] {
-                            ui.selectable_value(&mut self.ui.brush_anchor, anchor, anchor.label());
+                            ui.selectable_value(
+                                &mut self.session.ui.brush_anchor,
+                                anchor,
+                                anchor.label(),
+                            );
                         }
                     });
                 ui.end_row();
             });
         ui.small(format!(
             "{} × {} = {} células. {}",
-            self.ui.brush_width,
-            self.ui.brush_height,
-            self.ui.brush_width * self.ui.brush_height,
-            self.ui.brush_anchor.description(),
+            self.session.ui.brush_width,
+            self.session.ui.brush_height,
+            self.session.ui.brush_width * self.session.ui.brush_height,
+            self.session.ui.brush_anchor.description(),
         ));
         ui.horizontal(|ui| {
             ui.label("Detalhe L2J");
             for stride in [1, 2, 4, 8] {
                 *visual_changed |= ui
-                    .selectable_value(&mut self.ui.visual_stride, stride, format!("1:{stride}"))
+                    .selectable_value(
+                        &mut self.session.ui.visual_stride,
+                        stride,
+                        format!("1:{stride}"),
+                    )
                     .changed();
             }
         });
         ui.add_space(3.0);
-        let block_x = self.ui.selected.x / 8;
-        let block_y = self.ui.selected.y / 8;
+        let block_x = self.session.ui.selected.x / 8;
+        let block_y = self.session.ui.selected.y / 8;
         let block_kind = self
+            .session
             .document
             .block_type(block_x, block_y)
             .unwrap_or(EditableBlockType::Simple);
@@ -1790,9 +1850,9 @@ impl EditorView {
         } else {
             "Selecionar as 64 células do bloco"
         };
-        let response = ui.add_enabled(self.loaded && self.has_context, egui::Button::new(label));
+        let response = ui.add_enabled(self.session.loaded, egui::Button::new(label));
         if response.clicked() {
-            let selected = self.select_current_block_cells();
+            let selected = self.session.select_current_block_cells();
             if selected > 0 {
                 *visual_changed = true;
             }
@@ -1800,10 +1860,10 @@ impl EditorView {
         response.on_hover_text(
             "Seleciona a grade 8×8 do bloco atual na camada visível. Ao aplicar um preset, um bloco Simple é promovido automaticamente para Complex, permitindo alterar as células individualmente.",
         );
-        let selection_count = editor_active_selection_count(&self.ui);
+        let selection_count = editor_active_selection_count(&self.session.ui);
         ui.label(
             egui::RichText::new(format!("{} célula(s) ativa(s)", selection_count))
-                .color(theme_accent(self.ui.theme)),
+                .color(theme_accent(self.session.ui.theme)),
         );
     }
 
@@ -1813,9 +1873,9 @@ impl EditorView {
         action: &mut EditorAction,
         visual_changed: &mut bool,
     ) {
-        let x = self.ui.selected.x;
-        let y = self.ui.selected.y;
-        let layer_count = self.document.layer_count(x, y).unwrap_or(0);
+        let x = self.session.ui.selected.x;
+        let y = self.session.ui.selected.y;
+        let layer_count = self.session.document.layer_count(x, y).unwrap_or(0);
         if layer_count > 0 {
             ui.label(egui::RichText::new("Camadas da célula").strong());
             let mut requested_layer = None;
@@ -1828,7 +1888,7 @@ impl EditorView {
                     ui.end_row();
                     for layer_index in 0..layer_count {
                         let address = LayerAddress::new(x, y, layer_index);
-                        let active = layer_index == self.ui.visible_layer;
+                        let active = layer_index == self.session.ui.visible_layer;
                         if ui
                             .selectable_label(active, format!("L{layer_index}"))
                             .clicked()
@@ -1836,7 +1896,8 @@ impl EditorView {
                             requested_layer = Some(layer_index);
                         }
                         ui.monospace(
-                            self.document
+                            self.session
+                                .document
                                 .cell(address)
                                 .map(|entry| entry.height.to_string())
                                 .unwrap_or_else(|| "—".into()),
@@ -1845,23 +1906,23 @@ impl EditorView {
                     }
                 });
             if let Some(layer_index) = requested_layer {
-                self.ui.visible_layer = layer_index;
-                self.ui.selected.layer = layer_index;
-                self.ui.height_input_address = None;
+                self.session.ui.visible_layer = layer_index;
+                self.session.ui.selected.layer = layer_index;
+                self.session.ui.height_input_address = None;
                 *visual_changed = true;
             }
             ui.add_space(4.0);
         }
-        self.sync_height_input();
-        let Some(layer) = self.document.cell(self.ui.selected) else {
+        self.session.sync_height_input();
+        let Some(layer) = self.session.document.cell(self.session.ui.selected) else {
             ui.colored_label(
-                theme_error_color(self.ui.theme),
+                theme_error_color(self.session.ui.theme),
                 "A camada visível não existe nesta coluna.",
             );
             return;
         };
-        let bx = self.ui.selected.x / 8;
-        let by = self.ui.selected.y / 8;
+        let bx = self.session.ui.selected.x / 8;
+        let by = self.session.ui.selected.y / 8;
         ui.horizontal(|ui| {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(60.0, 60.0), egui::Sense::hover());
@@ -1871,8 +1932,8 @@ impl EditorView {
                 ui.painter(),
                 rect.shrink(5.0),
                 layer.nswe,
-                theme_accent(self.ui.theme),
-                theme_muted_color(self.ui.theme),
+                theme_accent(self.session.ui.theme),
+                theme_muted_color(self.session.ui.theme),
             );
             response.on_hover_text(format!(
                 "NSWE {:04b} — N {}  S {}  W {}  E {}",
@@ -1903,8 +1964,9 @@ impl EditorView {
                 ui.label(format!("NSWE: {:04b}", layer.nswe));
                 ui.label(format!(
                     "Camadas: {}",
-                    self.document
-                        .layer_count(self.ui.selected.x, self.ui.selected.y)
+                    self.session
+                        .document
+                        .layer_count(self.session.ui.selected.x, self.session.ui.selected.y)
                         .unwrap_or(0)
                 ));
             });
@@ -1914,18 +1976,18 @@ impl EditorView {
         ui.horizontal(|ui| {
             ui.label("Nova altura");
             ui.add(
-                egui::DragValue::new(&mut self.ui.height_input)
+                egui::DragValue::new(&mut self.session.ui.height_input)
                     .speed(f64::from(l2j::HEIGHT_STEP))
                     .clamp_range(
                         i32::from(l2j::MIN_EDITABLE_HEIGHT)..=i32::from(l2j::MAX_EDITABLE_HEIGHT),
                     ),
             );
             if ui.button("Aplicar").clicked() {
-                *action = EditorAction::SetHeight(self.ui.height_input);
+                *action = EditorAction::SetHeight(self.session.ui.height_input);
             }
         });
         ui.checkbox(
-            &mut self.ui.keyboard_height_adjust,
+            &mut self.session.ui.keyboard_height_adjust,
             "Ajustar altura com as setas Cima/Baixo",
         )
         .on_hover_text(
@@ -1935,10 +1997,11 @@ impl EditorView {
         ui.label(
             egui::RichText::new(format!(
                 "Bloco {bx},{by} · {:?}{}",
-                self.document
+                self.session
+                    .document
                     .block_type(bx, by)
                     .unwrap_or(EditableBlockType::Simple),
-                if self.document.is_block_dirty(bx, by) {
+                if self.session.document.is_block_dirty(bx, by) {
                     " · alterado"
                 } else {
                     ""
@@ -1965,15 +2028,17 @@ impl EditorView {
     }
 
     fn draw_block_section(&mut self, ui: &mut egui::Ui, action: &mut EditorAction) {
-        let bx = self.ui.selected.x / 8;
-        let by = self.ui.selected.y / 8;
+        let bx = self.session.ui.selected.x / 8;
+        let by = self.session.ui.selected.y / 8;
         ui.label(format!(
             "Tipo atual: {:?}",
-            self.document
+            self.session
+                .document
                 .block_type(bx, by)
                 .unwrap_or(EditableBlockType::Simple)
         ));
         let current = self
+            .session
             .document
             .block_type(bx, by)
             .unwrap_or(EditableBlockType::Simple);
@@ -1997,18 +2062,21 @@ impl EditorView {
 
     fn draw_visualization_section(&mut self, ui: &mut egui::Ui, visual_changed: &mut bool) {
         // Draw-time only: no mesh rebuild, so this is not a `visual_changed`.
-        ui.checkbox(&mut self.ui.hide_all_blocks, "Ocultar todos os blocos")
-            .on_hover_text("Exibe apenas o mapa, sem nenhum bloco de geodata.");
-        ui.add_enabled_ui(!self.ui.hide_all_blocks, |ui| {
+        ui.checkbox(
+            &mut self.session.ui.hide_all_blocks,
+            "Ocultar todos os blocos",
+        )
+        .on_hover_text("Exibe apenas o mapa, sem nenhum bloco de geodata.");
+        ui.add_enabled_ui(!self.session.ui.hide_all_blocks, |ui| {
             self.draw_block_visibility_options(ui, visual_changed);
         });
         ui.small("Mouse direito: olhar · esquerdo + direito: subir/descer.");
         ui.add_space(4.0);
         ui.label(format!(
             "{} blocos alterados",
-            self.document.changed_blocks()
+            self.session.document.changed_blocks()
         ));
-        if self.has_context {
+        if self.session.loaded {
             ui.small(format!("{} pacotes de contexto", self.package_count));
         }
     }
@@ -2016,27 +2084,27 @@ impl EditorView {
     fn draw_block_visibility_options(&mut self, ui: &mut egui::Ui, visual_changed: &mut bool) {
         *visual_changed |= ui
             .checkbox(
-                &mut self.ui.hide_fully_open_blocks,
+                &mut self.session.ui.hide_fully_open_blocks,
                 "Ocultar blocos 100% livres",
             )
             .on_hover_text(
                 "Oculta blocos Simple e todas as células sem qualquer direção bloqueada.",
             )
             .changed();
-        ui.add_enabled_ui(!self.ui.hide_fully_open_blocks, |ui| {
+        ui.add_enabled_ui(!self.session.ui.hide_fully_open_blocks, |ui| {
             *visual_changed |= ui
                 .checkbox(
-                    &mut self.ui.show_all_open_cells,
+                    &mut self.session.ui.show_all_open_cells,
                     "Mostrar toda a geodata aberta",
                 )
                 .changed();
-            if !self.ui.show_all_open_cells {
+            if !self.session.ui.show_all_open_cells {
                 ui.horizontal(|ui| {
                     ui.label("Contexto aberto");
                     for radius in [8, 16, 32, 64] {
                         *visual_changed |= ui
                             .selectable_value(
-                                &mut self.ui.open_context_radius,
+                                &mut self.session.ui.open_context_radius,
                                 radius,
                                 radius.to_string(),
                             )
@@ -2045,7 +2113,7 @@ impl EditorView {
                 });
             }
         });
-        if self.ui.hide_fully_open_blocks {
+        if self.session.ui.hide_fully_open_blocks {
             ui.small("Somente células com algum bloqueio permanecem visíveis.");
         }
     }
@@ -2054,9 +2122,9 @@ impl EditorView {
         ui.spacing_mut().item_spacing.y = 2.0;
         let [camera_x, camera_y, camera_z] =
             camera_location(self.preview.source_map.bounds, self.preview.camera.position);
-        let bx = self.ui.selected.x / 8;
-        let by = self.ui.selected.y / 8;
-        let map_name = if self.loaded {
+        let bx = self.session.ui.selected.x / 8;
+        let by = self.session.ui.selected.y / 8;
+        let map_name = if self.session.loaded {
             self.preview.source_map.name.as_str()
         } else {
             "Sem projeto"
@@ -2070,28 +2138,33 @@ impl EditorView {
                 ui.separator();
                 ui.label(format!(
                     "GEO: {},{} L{}",
-                    self.ui.selected.x, self.ui.selected.y, self.ui.visible_layer
+                    self.session.ui.selected.x,
+                    self.session.ui.selected.y,
+                    self.session.ui.visible_layer
                 ));
                 ui.separator();
                 ui.label(format!("BLOCO: {bx},{by}"));
                 ui.separator();
                 ui.label(format!(
                     "SELEÇÃO: {}",
-                    editor_active_selection_count(&self.ui)
+                    editor_active_selection_count(&self.session.ui)
                 ));
                 ui.separator();
-                ui.label(format!("ALTERADOS: {}", self.document.changed_blocks()));
+                ui.label(format!(
+                    "ALTERADOS: {}",
+                    self.session.document.changed_blocks()
+                ));
                 ui.separator();
                 ui.monospace(format!("CÂMERA: {camera_x} {camera_y} {camera_z}"));
             },
         );
         ui.separator();
-        let status = if self.ui.status.is_empty() {
+        let status = if self.session.ui.status.is_empty() {
             "Pronto. Clique para selecionar; Shift adiciona; Ctrl segue uma faixa; Esc limpa."
         } else {
-            &self.ui.status
+            &self.session.ui.status
         };
-        let status_color = editor_status_color(status, self.ui.theme);
+        let status_color = editor_status_color(status, self.session.ui.theme);
         ui.add_sized(
             [ui.available_width(), 18.0],
             egui::Label::new(egui::RichText::new(status).small().color(status_color))
@@ -2103,306 +2176,51 @@ impl EditorView {
 
 impl<H> EditorView<H> {
     fn apply(&mut self, action: EditorAction) {
-        if self.loading.is_project_loading()
-            && !matches!(action, EditorAction::None | EditorAction::OpenProject)
-        {
+        if self.loading.is_project_loading() {
             return;
         }
-        let bx = self.ui.selected.x / 8;
-        let by = self.ui.selected.y / 8;
-        if !matches!(action, EditorAction::None | EditorAction::OpenProject)
-            && (!self.loaded || !self.has_context)
-        {
-            self.ui.status = "Carregue o cliente e a geodata antes de editar.".into();
-            return;
-        }
-        if self.ui.selection_hidden
-            && matches!(
-                action,
-                EditorAction::RestoreBlock
-                    | EditorAction::Convert(_)
-                    | EditorAction::ApplyPreset(_)
-                    | EditorAction::SetHeight(_)
-            )
-        {
-            self.ui.status = "Selecione uma célula antes de editar.".into();
-            return;
-        }
-        match action {
-            EditorAction::None => {}
-            EditorAction::OpenProject => self.open_project(),
-            EditorAction::Save => self.save_opened_file(),
-            EditorAction::Undo => {
-                if self.document.undo() {
-                    self.after_edit("Operação desfeita.");
-                }
-            }
-            EditorAction::Redo => {
-                if self.document.redo() {
-                    self.after_edit("Operação refeita.");
-                }
-            }
-            EditorAction::RestoreBlock => match self.document.restore_block(bx, by) {
-                Ok(true) => self.after_edit("Bloco restaurado a partir do arquivo-base."),
-                Ok(false) => self.ui.status = "O bloco já corresponde ao arquivo-base.".into(),
-                Err(error) => self.ui.status = format!("Falha ao restaurar: {error}"),
-            },
-            EditorAction::Convert(target) => {
-                let result = self.document.convert_to_type(bx, by, target);
-                self.convert(result);
-            }
-            EditorAction::ApplyPreset(mask) => self.apply_preset(mask),
-            EditorAction::SetHeight(height) => self.apply_height(height),
-        }
-    }
-
-    fn convert(&mut self, result: Result<bool>) {
-        match result {
-            Ok(true) => self.after_edit("Conversão aplicada."),
-            Ok(false) => self.ui.status = "O bloco já está nesse formato.".into(),
-            Err(error) => self.ui.status = format!("Conversão recusada: {error}"),
-        }
-    }
-
-    fn apply_preset(&mut self, mask: u8) {
-        let targets = self.edit_targets();
-        if targets.is_empty() {
-            self.ui.status = "Selecione uma célula antes de aplicar um preset.".into();
-            return;
-        }
-        let result = self
-            .document
-            .force_set_nswe(targets, mask, format!("Preset NSWE {mask:04b}"));
-        if result.changed_cells == 0 {
-            self.ui.status = if result.rejected_links.is_empty() {
-                "As células selecionadas já usavam esse preset.".into()
-            } else {
-                result.rejected_links.join(" | ")
-            };
+        if matches!(action, EditorAction::OpenProject) {
+            self.open_project();
         } else {
-            self.after_edit(&format!(
-                "Preset NSWE {mask:04b} aplicado em {} células selecionadas.",
-                result.changed_cells,
-            ));
+            self.session.apply(action);
         }
-    }
-
-    fn apply_height(&mut self, requested_height: i32) {
-        let targets = self.edit_targets();
-        if targets.is_empty() {
-            self.ui.status = "Selecione uma célula antes de alterar a altura.".into();
-            return;
-        }
-        match self.document.set_height(
-            targets,
-            requested_height,
-            format!("Altura {requested_height}"),
-        ) {
-            Ok(result) => {
-                self.ui.height_input = i32::from(result.height);
-                self.ui.height_input_address = Some(self.ui.selected);
-                if result.changed_cells == 0 {
-                    self.ui.status = if result.rejected_cells.is_empty() {
-                        format!("As células ativas já estão na altura {}.", result.height)
-                    } else {
-                        result.rejected_cells.join(" | ")
-                    };
-                } else {
-                    self.after_edit(&format!(
-                        "Altura {} aplicada: {} células{}.",
-                        result.height,
-                        result.changed_cells,
-                        if result.promoted_blocks == 0 {
-                            String::new()
-                        } else {
-                            format!(
-                                ", {} bloco(s) Simple convertido(s) em Complex",
-                                result.promoted_blocks
-                            )
-                        }
-                    ));
-                }
-            }
-            Err(error) => self.ui.status = format!("Altura inválida: {error}"),
-        }
-    }
-
-    fn edit_targets(&self) -> Vec<LayerAddress> {
-        if self.ui.selection_hidden {
-            return Vec::new();
-        }
-        if !self.ui.selection.is_empty() {
-            return self.ui.selection.clone();
-        }
-        vec![LayerAddress::new(
-            self.ui.selected.x,
-            self.ui.selected.y,
-            self.ui.visible_layer,
-        )]
-    }
-
-    fn select_brush_area(&mut self, center: LayerAddress) {
-        let selection = brush_area_selection(
-            &self.document,
-            center,
-            self.ui.brush_width,
-            self.ui.brush_height,
-            self.ui.brush_anchor,
-            self.ui.hide_fully_open_blocks,
-        );
-        if selection.is_empty() {
-            self.ui.status = "O pincel não encontrou células editáveis nessa área.".into();
-            return;
-        }
-        self.ui.selected = center;
-        self.ui.visible_layer = center.layer;
-        self.ui.selection = selection;
-        self.ui.selection_hidden = false;
-        self.ui.rectangle_start = None;
-        self.ui.line_start = None;
-        self.ui.height_input_address = None;
-        self.ui.status = format!(
-            "Área {} × {} ({}) selecionada: {} células.",
-            self.ui.brush_width,
-            self.ui.brush_height,
-            self.ui.brush_anchor.label(),
-            self.ui.selection.len(),
-        );
-        self.refresh_editor_meshes();
-    }
-
-    fn select_current_block_cells(&mut self) -> usize {
-        let block_x = self.ui.selected.x / 8;
-        let block_y = self.ui.selected.y / 8;
-        let layer = self.ui.visible_layer;
-        let selection = block_layer_selection(&self.document, block_x, block_y, layer);
-        if selection.is_empty() {
-            self.ui.status = format!(
-                "O bloco {block_x},{block_y} não possui a camada L{layer} para selecionar."
-            );
-            return 0;
-        }
-        self.ui.selected = selection[0];
-        self.ui.height_input_address = None;
-        self.ui.selection = selection;
-        self.ui.selection_hidden = false;
-        self.ui.rectangle_start = None;
-        self.ui.line_start = None;
-        self.ui.status = format!(
-            "Bloco {block_x},{block_y} expandido: {} células selecionadas na camada L{layer}. Escolha um preset de passabilidade para aplicar.",
-            self.ui.selection.len()
-        );
-        self.ui.selection.len()
-    }
-
-    fn sync_height_input(&mut self) {
-        if self.ui.height_input_address == Some(self.ui.selected) {
-            return;
-        }
-        if let Some(layer) = self.document.cell(self.ui.selected) {
-            self.ui.height_input = i32::from(layer.height);
-            self.ui.height_input_address = Some(self.ui.selected);
-        } else {
-            self.ui.height_input_address = None;
-        }
-    }
-
-    /// Unreal package that backs the selected geodata for the current map type.
-    fn map_package(&self) -> Option<String> {
-        editor::geodata_region(Path::new(self.ui.open_path.trim()))
-            .map(|region| self.ui.map_type.package_name(&region))
-    }
-
-    fn save_opened_file(&mut self) {
-        if !self.loaded || !self.has_context {
-            self.ui.status = "Carregue um projeto antes de salvar.".into();
-            return;
-        }
-        let Some(path) = self.document.original_path().map(Path::to_path_buf) else {
-            self.ui.status = "A geodata aberta não possui um arquivo de origem para salvar.".into();
-            return;
-        };
-        match self.document.save_as(&path) {
-            Ok(summary) => {
-                let file_name = summary
-                    .path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("geodata.l2j");
-                self.ui.status = format!(
-                    "Salvo com sucesso: {file_name}\n{} blocos, {} conversões, {} células, {} direções | {} bytes",
-                    summary.changed_blocks,
-                    summary.conversion_blocks,
-                    summary.changed_cells,
-                    summary.changed_directions,
-                    summary.bytes,
-                );
-                if let Err(error) = self.persist_memory() {
-                    self.ui
-                        .status
-                        .push_str(&format!(" Aviso: memória não salva: {error}"));
-                }
-            }
-            Err(error) => self.ui.status = format!("Falha ao salvar: {error}"),
-        }
-    }
-
-    fn after_edit(&mut self, status: &str) {
-        self.ui.status = status.into();
-        self.refresh_geodata();
     }
 
     fn persist_memory(&self) -> Result<()> {
         editor::save_memory(&EditorMemory {
-            client_root: self.ui.client_root.trim().to_owned(),
-            geodata_path: self.ui.open_path.trim().to_owned(),
-            map_type: self.ui.map_type,
-            theme: self.ui.theme,
+            client_root: self.session.ui.client_root.trim().to_owned(),
+            geodata_path: self.session.ui.open_path.trim().to_owned(),
+            map_type: self.session.ui.map_type,
+            theme: self.session.ui.theme,
         })
     }
 
-    fn refresh_geodata(&mut self) {
-        self.refresh_editor_meshes();
-    }
-
-    fn clear_active_selection(&mut self) {
-        if self.ui.selection_hidden || !self.loaded || !self.has_context {
-            return;
-        }
-        self.ui.selection_hidden = true;
-        self.ui.selection.clear();
-        self.ui.rectangle_start = None;
-        self.ui.line_start = None;
-        self.ui.pending_plain_selection = false;
-        self.refresh_editor_meshes();
-        self.ui.status = "Seleção removida.".into();
-    }
-
     fn refresh_editor_meshes(&mut self) {
+        self.session.overlay_dirty = false;
         self.overlays.refresh(
             &self.preview.device,
             &self.preview.queue,
             &self.preview.source_map,
-            &mut self.document,
-            &self.ui,
+            &mut self.session.document,
+            &self.session.ui,
         );
     }
 }
 
 impl EditorView {
     fn pick(&self) -> Option<LayerAddress> {
-        let position = self.ui.last_cursor?;
+        let position = self.host.last_cursor?;
         let viewport = viewport_pixels(
             self.viewport,
             self.host.window.scale_factor() as f32,
             [self.preview.config.width, self.preview.config.height],
         );
-        self.pick_in(viewport, egui::pos2(position.x as f32, position.y as f32))
+        self.pick_in(viewport, [position.x as f32, position.y as f32])
     }
 }
 
 impl<H> EditorView<H> {
-    fn pick_in(&self, viewport: egui::Rect, point: egui::Pos2) -> Option<LayerAddress> {
+    fn pick_in(&self, viewport: Viewport, point: [f32; 2]) -> Option<LayerAddress> {
         let [x, y] = viewport_ndc(viewport, point)?;
         let width = viewport.width();
         let height = viewport.height();
@@ -2431,120 +2249,16 @@ impl<H> EditorView<H> {
             self.preview.camera.position[2] + origin.z,
         ];
         pick_l2j_ray(
-            &self.document,
+            &self.session.document,
             self.preview.source_map.bounds,
             ray_origin,
             ray,
-            self.ui
+            self.session
+                .ui
                 .show_selected_layer_only
-                .then_some(self.ui.visible_layer),
-            self.ui.hide_fully_open_blocks,
+                .then_some(self.session.ui.visible_layer),
+            self.session.ui.hide_fully_open_blocks,
         )
-    }
-
-    fn select_rectangle(&mut self, start: LayerAddress, end: LayerAddress) {
-        const MAX_SELECTION: usize = 65_536;
-        let (min_x, max_x) = (start.x.min(end.x), start.x.max(end.x));
-        let (min_y, max_y) = (start.y.min(end.y), start.y.max(end.y));
-        let mut selection = std::mem::take(&mut self.ui.selection);
-        if selection.is_empty() && !self.ui.selection_hidden {
-            selection.push(self.ui.selected);
-        }
-        self.ui.selection_hidden = false;
-        let mut selected_cells = selection
-            .iter()
-            .map(|cell| (cell.x, cell.y, cell.layer))
-            .collect::<HashSet<_>>();
-        let mut limited = false;
-        'rows: for x in min_x..=max_x {
-            for y in min_y..=max_y {
-                if let Some(count) = self.document.layer_count(x, y) {
-                    let cell = LayerAddress::new(x, y, end.layer.min(count.saturating_sub(1)));
-                    if selected_cells.insert((cell.x, cell.y, cell.layer)) {
-                        if selection.len() == MAX_SELECTION {
-                            limited = true;
-                            break 'rows;
-                        }
-                        selection.push(cell);
-                    }
-                }
-            }
-        }
-        self.ui.selected = end;
-        self.ui.visible_layer = end.layer;
-        self.ui.selection = selection;
-        self.ui.status = if limited {
-            format!(
-                "Seleção limitada a 65.536 células ({} selecionadas).",
-                self.ui.selection.len()
-            )
-        } else {
-            format!("{} células selecionadas.", self.ui.selection.len())
-        };
-        self.refresh_editor_meshes();
-    }
-
-    fn toggle_selection(&mut self, cell: LayerAddress) {
-        if self.ui.selection_hidden {
-            self.ui.selection.clear();
-            self.ui.selection_hidden = false;
-        } else if self.ui.selection.is_empty() {
-            self.ui.selection.push(self.ui.selected);
-        }
-        self.ui.selected = cell;
-        self.ui.visible_layer = cell.layer;
-        if let Some(index) = self.ui.selection.iter().position(|entry| *entry == cell) {
-            if self.ui.selection.len() > 1 {
-                self.ui.selection.remove(index);
-            }
-        } else {
-            self.ui.selection.push(cell);
-        }
-        self.ui.status = format!("{} células selecionadas.", self.ui.selection.len());
-        self.refresh_editor_meshes();
-    }
-
-    fn select_line_endpoint(&mut self, cell: LayerAddress) {
-        self.ui.selection_hidden = false;
-        let Some(start) = self.ui.line_start.take() else {
-            self.ui.line_start = Some(cell);
-            self.ui.selected = cell;
-            self.ui.visible_layer = cell.layer;
-            self.ui.selection = vec![cell];
-            self.ui.status = format!(
-                "Início da linha: Geo {},{}. Com Ctrl pressionado, clique no fim.",
-                cell.x, cell.y
-            );
-            self.refresh_editor_meshes();
-            return;
-        };
-
-        // A straight Bresenham range is a useful fallback, but authored
-        // walkable strips commonly bend around scenery or climb a short
-        // stair. Prefer the connected strip that has the same visual NSWE
-        // class as both endpoints; it still stays in a bounded area around
-        // the requested range so it cannot wander through the whole map.
-        let (selection, followed_strip) = flexible_line_selection(&self.document, start, cell)
-            .map(|selection| (selection, true))
-            .unwrap_or_else(|| (straight_line_selection(&self.document, start, cell), false));
-        self.ui.selection_hidden = false;
-        self.ui.selected = cell;
-        self.ui.visible_layer = cell.layer;
-        self.ui.selection = selection;
-        self.ui.status = format!(
-            "{}: Geo {},{} → {},{} ({} células).",
-            if followed_strip {
-                "Faixa contínua selecionada"
-            } else {
-                "Linha direta selecionada"
-            },
-            start.x,
-            start.y,
-            cell.x,
-            cell.y,
-            self.ui.selection.len()
-        );
-        self.refresh_editor_meshes();
     }
 }
 fn brush_size(requested_size: usize) -> usize {
@@ -2865,26 +2579,59 @@ fn reconstruct_route(
 }
 
 /// Clamp to the surface even while panels resize or the window is minimized.
-fn viewport_pixels(rect: egui::Rect, scale: f32, surface: [u32; 2]) -> egui::Rect {
-    let size = egui::vec2(surface[0].max(1) as f32, surface[1].max(1) as f32);
-    let min = egui::pos2(
-        (rect.left() * scale).floor().clamp(0.0, size.x - 1.0),
-        (rect.top() * scale).floor().clamp(0.0, size.y - 1.0),
-    );
-    let max = egui::pos2(
-        (rect.right() * scale).ceil().clamp(min.x + 1.0, size.x),
-        (rect.bottom() * scale).ceil().clamp(min.y + 1.0, size.y),
-    );
-    egui::Rect::from_min_max(min, max)
+#[derive(Clone, Copy, Default)]
+struct Viewport {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
-fn viewport_ndc(rect: egui::Rect, point: egui::Pos2) -> Option<[f32; 2]> {
-    if !rect.contains(point) {
+impl Viewport {
+    fn left(self) -> f32 {
+        self.x
+    }
+    fn top(self) -> f32 {
+        self.y
+    }
+    fn width(self) -> f32 {
+        self.w
+    }
+    fn height(self) -> f32 {
+        self.h
+    }
+    fn right(self) -> f32 {
+        self.x + self.w
+    }
+    fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+}
+
+fn viewport_pixels(rect: Viewport, scale: f32, surface: [u32; 2]) -> Viewport {
+    let width = surface[0].max(1) as f32;
+    let height = surface[1].max(1) as f32;
+    let x = (rect.x * scale).round().clamp(0., width - 1.);
+    let y = (rect.y * scale).round().clamp(0., height - 1.);
+    Viewport {
+        x,
+        y,
+        w: (rect.right() * scale).round().clamp(x + 1., width) - x,
+        h: (rect.bottom() * scale).round().clamp(y + 1., height) - y,
+    }
+}
+
+fn viewport_ndc(rect: Viewport, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+    if rect.w <= 0.
+        || rect.h <= 0.
+        || !(rect.x..=rect.right()).contains(&x)
+        || !(rect.y..=rect.bottom()).contains(&y)
+    {
         return None;
     }
     Some([
-        (point.x - rect.left()) / rect.width() * 2.0 - 1.0,
-        1.0 - (point.y - rect.top()) / rect.height() * 2.0,
+        (x - rect.x) / rect.w * 2. - 1.,
+        1. - (y - rect.y) / rect.h * 2.,
     ])
 }
 
@@ -5293,34 +5040,47 @@ mod tests {
 
     #[test]
     fn viewport_picking_tracks_panel_bounds_and_display_scale() {
-        let logical = egui::Rect::from_min_max(egui::pos2(0.0, 112.0), egui::pos2(1088.0, 944.0));
-        for scale in [1.0, 1.25, 2.0] {
+        let logical = Viewport {
+            x: 0.,
+            y: 112.,
+            w: 1088.,
+            h: 832.,
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
             let viewport = viewport_pixels(
                 logical,
                 scale,
                 [(1440.0 * scale) as u32, (1000.0 * scale) as u32],
             );
-            assert_eq!(viewport_ndc(viewport, viewport.center()), Some([0.0, 0.0]));
             assert_eq!(
-                viewport_ndc(viewport, viewport.left_top()),
+                viewport_ndc(viewport, [544. * scale, 528. * scale]),
+                Some([0.0, 0.0])
+            );
+            assert_eq!(
+                viewport_ndc(viewport, [0., 112. * scale]),
                 Some([-1.0, 1.0])
             );
             assert_eq!(
-                viewport_ndc(viewport, viewport.right_bottom()),
+                viewport_ndc(viewport, [1088. * scale, 944. * scale]),
                 Some([1.0, -1.0])
             );
             assert_eq!(
-                viewport_ndc(viewport, viewport.right_center() + egui::vec2(1.0, 0.0)),
+                viewport_ndc(viewport, [1088. * scale + 1., 528. * scale]),
                 None
             );
-            assert_eq!(viewport_ndc(viewport, egui::pos2(100.0, 20.0)), None);
+            assert_eq!(viewport_ndc(viewport, [100., 20.]), None);
         }
     }
 
     #[test]
     fn viewport_remains_valid_when_panels_exceed_a_small_surface() {
         let rect = viewport_pixels(
-            egui::Rect::from_min_max(egui::pos2(0.0, 112.0), egui::pos2(-200.0, -30.0)),
+            Viewport {
+                x: 0.,
+                y: 112.,
+                w: -200.,
+                h: -142.,
+            },
             1.5,
             [120, 90],
         );
@@ -6270,6 +6030,53 @@ mod tests {
             editor_cell_color(Layer { height: 0, nswe: 0 }, true),
             [255, 235, 0, 255]
         );
+    }
+
+    #[test]
+    fn session_tracks_the_saved_revision_without_replacing_the_restore_base() {
+        let dir = std::env::temp_dir().join(format!("geodata-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("22_22.l2j");
+        let original = Document::blank().to_bytes().unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let mut session = EditorSession::new(
+            Document::open(&path).unwrap(),
+            true,
+            EditorUi {
+                open_path: dir.join("other.l2j").display().to_string(),
+                brush_width: 1,
+                brush_height: 1,
+                selection_hidden: true,
+                ..Default::default()
+            },
+        );
+        let cell = LayerAddress::new(4, 5, 0);
+        session.apply(EditorAction::ApplyPreset(0));
+        assert_eq!(session.document.cell(cell).unwrap().nswe, 15);
+        session.select_brush_area(cell);
+        session.apply(EditorAction::ApplyPreset(3));
+        assert!(session.document.has_unsaved_changes());
+        session.apply(EditorAction::Save);
+        assert_eq!(Document::open(&path).unwrap().cell(cell).unwrap().nswe, 3);
+        assert!(!dir.join("other.l2j").exists());
+        assert!(!session.document.has_unsaved_changes());
+        assert_eq!(session.document.changed_blocks(), 1);
+        session.apply(EditorAction::Undo);
+        assert!(session.document.has_unsaved_changes());
+        assert_eq!(session.document.cell(cell).unwrap().nswe, 15);
+        session.apply(EditorAction::Redo);
+        assert!(!session.document.has_unsaved_changes());
+        session.apply(EditorAction::RestoreBlock);
+        assert_eq!(session.document.to_bytes().unwrap(), original);
+        assert!(session.document.has_unsaved_changes());
+        session.apply(EditorAction::Undo);
+        session.apply(EditorAction::Undo);
+        session.apply(EditorAction::ApplyPreset(1));
+        assert!(session.document.has_unsaved_changes());
+        std::fs::remove_dir_all(dir).unwrap();
+        session.apply(EditorAction::Save);
+        assert!(session.ui.status.contains("Falha ao salvar"));
+        assert!(session.document.has_unsaved_changes());
     }
 
     #[test]

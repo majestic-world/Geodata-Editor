@@ -22,8 +22,8 @@ impl FrameProbe {
 }
 
 impl<H> EditorView<H> {
-    pub(super) fn sweep(&mut self, viewport: egui::Rect) {
-        if !self.loaded || self.loading.is_busy() {
+    pub(super) fn sweep(&mut self, viewport: super::Viewport) {
+        if !self.session.loaded || self.loading.is_busy() {
             return;
         }
         let Some(probe) = self.probe.as_mut() else {
@@ -54,14 +54,14 @@ impl<H> EditorView<H> {
         );
         if !textured {
             std::fs::write(&probe.output, report).unwrap();
-            self.ui.textured_view = true;
+            self.session.ui.textured_view = true;
             self.enable_textured_view();
         } else {
             let mut result = std::fs::read_to_string(&probe.output).unwrap();
             if self.textured_scene.is_some() {
                 result.push_str(&report);
             } else {
-                result.push_str(&self.ui.status);
+                result.push_str(&self.session.ui.status);
             }
             std::fs::write(&probe.output, result).unwrap();
             self.probe = None;

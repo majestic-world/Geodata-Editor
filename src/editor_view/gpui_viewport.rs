@@ -151,8 +151,8 @@ impl Workspace {
         self.look = None;
         if let Ok(view) = &mut self.view {
             view.preview.input = CameraInput::default();
-            view.ui.pending_plain_selection = false;
-            view.ui.rectangle_start = None;
+            view.session.ui.pending_plain_selection = false;
+            view.session.ui.rectangle_start = None;
         }
     }
 
@@ -186,7 +186,7 @@ impl Workspace {
                 return;
             }
             "escape" if down => {
-                view.clear_active_selection();
+                view.session.clear_active_selection();
                 cx.notify();
                 return;
             }
@@ -223,17 +223,17 @@ impl Workspace {
             match native::Look::begin(window) {
                 Ok(look) => self.look = Some(look),
                 Err(error) => {
-                    view.ui.status = error.to_string();
+                    view.session.ui.status = error.to_string();
                     self.release();
                     cx.notify();
                     return;
                 }
             }
             input.right_pressed = true;
-            view.ui.pending_plain_selection = false;
+            view.session.ui.pending_plain_selection = false;
         } else {
             input.left_pressed = true;
-            view.ui.pending_plain_selection = !input.uses_left_for_vertical_navigation();
+            view.session.ui.pending_plain_selection = !input.uses_left_for_vertical_navigation();
         }
         input.update_dual_button_navigation();
         cx.notify();
@@ -252,8 +252,8 @@ impl Workspace {
         }
         input.update_dual_button_navigation();
         if event.button == MouseButton::Left
-            && std::mem::take(&mut view.ui.pending_plain_selection)
-            && view.loaded
+            && std::mem::take(&mut view.session.ui.pending_plain_selection)
+            && view.session.loaded
             && !view.loading.is_project_loading()
         {
             let factor = window.scale_factor();
@@ -261,8 +261,8 @@ impl Workspace {
                 f32::from(event.position.x) * factor - (f32::from(self.origin.x) * factor).round();
             let y =
                 f32::from(event.position.y) * factor - (f32::from(self.origin.y) * factor).round();
-            if let Some(hit) = view.pick_in(view.viewport, egui::pos2(x, y)) {
-                view.select_brush_area(hit);
+            if let Some(hit) = view.pick_in(view.viewport, [x, y]) {
+                view.session.select_brush_area(hit);
             }
         }
         cx.notify();
@@ -290,8 +290,11 @@ impl Workspace {
         if size != view.preview.size {
             view.preview.resize(size);
         }
-        view.viewport =
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        view.viewport = super::Viewport {
+            w: width as f32,
+            h: height as f32,
+            ..Default::default()
+        };
         let output = match view.preview.surface.get_current_texture() {
             Ok(output) => output,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -353,12 +356,12 @@ impl Render for Workspace {
             window.request_animation_frame();
         }
         let pos = camera_location(preview.source_map.bounds, preview.camera.position);
-        let cell = view.ui.selected;
+        let cell = view.session.ui.selected;
         let info = format!(
             "{}    Geo {}, {}  L{}    Câmera {} {} {}",
             preview.source_map.name, cell.x, cell.y, cell.layer, pos[0], pos[1], pos[2]
         );
-        let status = view.ui.status.clone();
+        let status = view.session.ui.status.clone();
         let viewport = window.viewport_size();
         let popup = self.overlay.map(|kind| {
             let (x, y, w, h, text) = match kind {
@@ -450,8 +453,8 @@ impl Render for Workspace {
                         }))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Ok(view) = &mut this.view {
-                                view.ui.textured_view = !view.ui.textured_view;
-                                if view.ui.textured_view {
+                                view.session.ui.textured_view = !view.session.ui.textured_view;
+                                if view.session.ui.textured_view {
                                     view.enable_textured_view();
                                 }
                                 cx.notify();

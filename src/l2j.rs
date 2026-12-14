@@ -344,6 +344,8 @@ pub struct Document {
     changed_block_count: usize,
     render_changes: Vec<(usize, usize)>,
     original_path: Option<PathBuf>,
+    // None means the saved branch was discarded by a new edit after undo.
+    saved_depth: Option<usize>,
     undo: Vec<EditOperation>,
     redo: Vec<EditOperation>,
 }
@@ -401,6 +403,7 @@ impl Document {
             changed_block_count: 0,
             render_changes: Vec::new(),
             original_path: None,
+            saved_depth: Some(0),
             undo: Vec::new(),
             redo: Vec::new(),
         })
@@ -700,6 +703,21 @@ impl Document {
         Ok(result)
     }
 
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.saved_depth != Some(self.undo.len())
+    }
+
+    /// Record a save point without changing the base used by restore_block.
+    pub fn save_opened(&mut self) -> Result<SaveSummary> {
+        let path = self
+            .original_path
+            .as_ref()
+            .ok_or_else(|| AppError::InvalidArgument("Geodata sem arquivo de origem.".into()))?;
+        let summary = self.save_as(path)?;
+        self.saved_depth = Some(self.undo.len());
+        Ok(summary)
+    }
+
     pub fn save_as(&self, destination: impl AsRef<Path>) -> Result<SaveSummary> {
         let destination = destination.as_ref();
         if !matches_destination(&self.format, destination) {
@@ -977,6 +995,12 @@ impl Document {
             .iter()
             .map(|(index, _)| (*index, self.blocks[*index].current.clone()))
             .collect();
+        if self
+            .saved_depth
+            .is_some_and(|depth| depth > self.undo.len())
+        {
+            self.saved_depth = None;
+        }
         self.undo.push(EditOperation {
             label,
             before,

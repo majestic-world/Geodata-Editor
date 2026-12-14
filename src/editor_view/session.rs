@@ -1,0 +1,375 @@
+//! Document commands shared by toolbar, menus and keyboard.
+use super::*;
+
+pub(super) struct EditorSession {
+    pub(super) document: Document,
+    pub(super) loaded: bool,
+    pub(super) ui: EditorUi,
+    pub(super) max_layer_count: usize,
+    pub(super) overlay_dirty: bool,
+}
+
+impl EditorSession {
+    pub(super) fn new(document: Document, loaded: bool, ui: EditorUi) -> Self {
+        let max_layer_count = document.max_layer_count().max(1);
+        Self {
+            document,
+            loaded,
+            ui,
+            max_layer_count,
+            overlay_dirty: false,
+        }
+    }
+    pub(super) fn apply(&mut self, action: EditorAction) {
+        let bx = self.ui.selected.x / 8;
+        let by = self.ui.selected.y / 8;
+        if !matches!(action, EditorAction::None | EditorAction::OpenProject) && (!self.loaded) {
+            self.ui.status = "Carregue o cliente e a geodata antes de editar.".into();
+            return;
+        }
+        if self.ui.selection_hidden
+            && matches!(
+                action,
+                EditorAction::RestoreBlock
+                    | EditorAction::Convert(_)
+                    | EditorAction::ApplyPreset(_)
+                    | EditorAction::SetHeight(_)
+            )
+        {
+            self.ui.status = "Selecione uma célula antes de editar.".into();
+            return;
+        }
+        match action {
+            EditorAction::None | EditorAction::OpenProject => return,
+            EditorAction::Save => self.save_opened_file(),
+            EditorAction::Undo => {
+                if self.document.undo() {
+                    self.after_edit("Operação desfeita.");
+                }
+            }
+            EditorAction::Redo => {
+                if self.document.redo() {
+                    self.after_edit("Operação refeita.");
+                }
+            }
+            EditorAction::RestoreBlock => match self.document.restore_block(bx, by) {
+                Ok(true) => self.after_edit("Bloco restaurado a partir do arquivo-base."),
+                Ok(false) => self.ui.status = "O bloco já corresponde ao arquivo-base.".into(),
+                Err(error) => self.ui.status = format!("Falha ao restaurar: {error}"),
+            },
+            EditorAction::Convert(target) => {
+                let result = self.document.convert_to_type(bx, by, target);
+                self.convert(result);
+            }
+            EditorAction::ApplyPreset(mask) => self.apply_preset(mask),
+            EditorAction::SetHeight(height) => self.apply_height(height),
+        }
+    }
+
+    fn convert(&mut self, result: Result<bool>) {
+        match result {
+            Ok(true) => self.after_edit("Conversão aplicada."),
+            Ok(false) => self.ui.status = "O bloco já está nesse formato.".into(),
+            Err(error) => self.ui.status = format!("Conversão recusada: {error}"),
+        }
+    }
+
+    fn apply_preset(&mut self, mask: u8) {
+        let targets = self.edit_targets();
+        if targets.is_empty() {
+            self.ui.status = "Selecione uma célula antes de aplicar um preset.".into();
+            return;
+        }
+        let result = self
+            .document
+            .force_set_nswe(targets, mask, format!("Preset NSWE {mask:04b}"));
+        if result.changed_cells == 0 {
+            self.ui.status = if result.rejected_links.is_empty() {
+                "As células selecionadas já usavam esse preset.".into()
+            } else {
+                result.rejected_links.join(" | ")
+            };
+        } else {
+            self.after_edit(&format!(
+                "Preset NSWE {mask:04b} aplicado em {} células selecionadas.",
+                result.changed_cells,
+            ));
+        }
+    }
+
+    fn apply_height(&mut self, requested_height: i32) {
+        let targets = self.edit_targets();
+        if targets.is_empty() {
+            self.ui.status = "Selecione uma célula antes de alterar a altura.".into();
+            return;
+        }
+        match self.document.set_height(
+            targets,
+            requested_height,
+            format!("Altura {requested_height}"),
+        ) {
+            Ok(result) => {
+                self.ui.height_input = i32::from(result.height);
+                self.ui.height_input_address = Some(self.ui.selected);
+                if result.changed_cells == 0 {
+                    self.ui.status = if result.rejected_cells.is_empty() {
+                        format!("As células ativas já estão na altura {}.", result.height)
+                    } else {
+                        result.rejected_cells.join(" | ")
+                    };
+                } else {
+                    self.after_edit(&format!(
+                        "Altura {} aplicada: {} células{}.",
+                        result.height,
+                        result.changed_cells,
+                        if result.promoted_blocks == 0 {
+                            String::new()
+                        } else {
+                            format!(
+                                ", {} bloco(s) Simple convertido(s) em Complex",
+                                result.promoted_blocks
+                            )
+                        }
+                    ));
+                }
+            }
+            Err(error) => self.ui.status = format!("Altura inválida: {error}"),
+        }
+    }
+
+    fn edit_targets(&self) -> Vec<LayerAddress> {
+        if self.ui.selection_hidden {
+            return Vec::new();
+        }
+        if !self.ui.selection.is_empty() {
+            return self.ui.selection.clone();
+        }
+        vec![LayerAddress::new(
+            self.ui.selected.x,
+            self.ui.selected.y,
+            self.ui.visible_layer,
+        )]
+    }
+
+    pub(super) fn select_brush_area(&mut self, center: LayerAddress) {
+        let selection = brush_area_selection(
+            &self.document,
+            center,
+            self.ui.brush_width,
+            self.ui.brush_height,
+            self.ui.brush_anchor,
+            self.ui.hide_fully_open_blocks,
+        );
+        if selection.is_empty() {
+            self.ui.status = "O pincel não encontrou células editáveis nessa área.".into();
+            return;
+        }
+        self.ui.selected = center;
+        self.ui.visible_layer = center.layer;
+        self.ui.selection = selection;
+        self.ui.selection_hidden = false;
+        self.ui.rectangle_start = None;
+        self.ui.line_start = None;
+        self.ui.height_input_address = None;
+        self.ui.status = format!(
+            "Área {} × {} ({}) selecionada: {} células.",
+            self.ui.brush_width,
+            self.ui.brush_height,
+            self.ui.brush_anchor.label(),
+            self.ui.selection.len(),
+        );
+        self.overlay_dirty = true;
+    }
+
+    pub(super) fn select_current_block_cells(&mut self) -> usize {
+        let block_x = self.ui.selected.x / 8;
+        let block_y = self.ui.selected.y / 8;
+        let layer = self.ui.visible_layer;
+        let selection = block_layer_selection(&self.document, block_x, block_y, layer);
+        if selection.is_empty() {
+            self.ui.status = format!(
+                "O bloco {block_x},{block_y} não possui a camada L{layer} para selecionar."
+            );
+            return 0;
+        }
+        self.ui.selected = selection[0];
+        self.ui.height_input_address = None;
+        self.ui.selection = selection;
+        self.ui.selection_hidden = false;
+        self.ui.rectangle_start = None;
+        self.ui.line_start = None;
+        self.ui.status = format!(
+            "Bloco {block_x},{block_y} expandido: {} células selecionadas na camada L{layer}. Escolha um preset de passabilidade para aplicar.",
+            self.ui.selection.len()
+        );
+        self.overlay_dirty = true;
+        self.ui.selection.len()
+    }
+
+    pub(super) fn sync_height_input(&mut self) {
+        if self.ui.height_input_address == Some(self.ui.selected) {
+            return;
+        }
+        if let Some(layer) = self.document.cell(self.ui.selected) {
+            self.ui.height_input = i32::from(layer.height);
+            self.ui.height_input_address = Some(self.ui.selected);
+        } else {
+            self.ui.height_input_address = None;
+        }
+    }
+
+    /// Unreal package that backs the selected geodata for the current map type.
+    pub(super) fn map_package(&self) -> Option<String> {
+        editor::geodata_region(Path::new(self.ui.open_path.trim()))
+            .map(|region| self.ui.map_type.package_name(&region))
+    }
+
+    fn save_opened_file(&mut self) {
+        if !self.loaded {
+            self.ui.status = "Carregue um projeto antes de salvar.".into();
+            return;
+        }
+        match self.document.save_opened() {
+            Ok(summary) => {
+                let file_name = summary
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("geodata.l2j");
+                self.ui.status = format!(
+                    "Salvo com sucesso: {file_name}\n{} blocos, {} conversões, {} células, {} direções | {} bytes",
+                    summary.changed_blocks,
+                    summary.conversion_blocks,
+                    summary.changed_cells,
+                    summary.changed_directions,
+                    summary.bytes,
+                );
+            }
+            Err(error) => self.ui.status = format!("Falha ao salvar: {error}"),
+        }
+    }
+
+    fn after_edit(&mut self, status: &str) {
+        self.ui.status = status.into();
+        self.ui.height_input_address = None;
+        self.overlay_dirty = true;
+    }
+
+    pub(super) fn clear_active_selection(&mut self) {
+        if self.ui.selection_hidden || !self.loaded {
+            return;
+        }
+        self.ui.selection_hidden = true;
+        self.ui.selection.clear();
+        self.ui.rectangle_start = None;
+        self.ui.line_start = None;
+        self.ui.pending_plain_selection = false;
+        self.overlay_dirty = true;
+        self.ui.status = "Seleção removida.".into();
+    }
+
+    pub(super) fn select_rectangle(&mut self, start: LayerAddress, end: LayerAddress) {
+        const MAX_SELECTION: usize = 65_536;
+        let (min_x, max_x) = (start.x.min(end.x), start.x.max(end.x));
+        let (min_y, max_y) = (start.y.min(end.y), start.y.max(end.y));
+        let mut selection = std::mem::take(&mut self.ui.selection);
+        if selection.is_empty() && !self.ui.selection_hidden {
+            selection.push(self.ui.selected);
+        }
+        self.ui.selection_hidden = false;
+        let mut selected_cells = selection
+            .iter()
+            .map(|cell| (cell.x, cell.y, cell.layer))
+            .collect::<HashSet<_>>();
+        let mut limited = false;
+        'rows: for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                if let Some(count) = self.document.layer_count(x, y) {
+                    let cell = LayerAddress::new(x, y, end.layer.min(count.saturating_sub(1)));
+                    if selected_cells.insert((cell.x, cell.y, cell.layer)) {
+                        if selection.len() == MAX_SELECTION {
+                            limited = true;
+                            break 'rows;
+                        }
+                        selection.push(cell);
+                    }
+                }
+            }
+        }
+        self.ui.selected = end;
+        self.ui.visible_layer = end.layer;
+        self.ui.selection = selection;
+        self.ui.status = if limited {
+            format!(
+                "Seleção limitada a 65.536 células ({} selecionadas).",
+                self.ui.selection.len()
+            )
+        } else {
+            format!("{} células selecionadas.", self.ui.selection.len())
+        };
+        self.overlay_dirty = true;
+    }
+
+    pub(super) fn toggle_selection(&mut self, cell: LayerAddress) {
+        if self.ui.selection_hidden {
+            self.ui.selection.clear();
+            self.ui.selection_hidden = false;
+        } else if self.ui.selection.is_empty() {
+            self.ui.selection.push(self.ui.selected);
+        }
+        self.ui.selected = cell;
+        self.ui.visible_layer = cell.layer;
+        if let Some(index) = self.ui.selection.iter().position(|entry| *entry == cell) {
+            if self.ui.selection.len() > 1 {
+                self.ui.selection.remove(index);
+            }
+        } else {
+            self.ui.selection.push(cell);
+        }
+        self.ui.status = format!("{} células selecionadas.", self.ui.selection.len());
+        self.overlay_dirty = true;
+    }
+
+    pub(super) fn select_line_endpoint(&mut self, cell: LayerAddress) {
+        self.ui.selection_hidden = false;
+        let Some(start) = self.ui.line_start.take() else {
+            self.ui.line_start = Some(cell);
+            self.ui.selected = cell;
+            self.ui.visible_layer = cell.layer;
+            self.ui.selection = vec![cell];
+            self.ui.status = format!(
+                "Início da linha: Geo {},{}. Com Ctrl pressionado, clique no fim.",
+                cell.x, cell.y
+            );
+            self.overlay_dirty = true;
+            return;
+        };
+
+        // A straight Bresenham range is a useful fallback, but authored
+        // walkable strips commonly bend around scenery or climb a short
+        // stair. Prefer the connected strip that has the same visual NSWE
+        // class as both endpoints; it still stays in a bounded area around
+        // the requested range so it cannot wander through the whole map.
+        let (selection, followed_strip) = flexible_line_selection(&self.document, start, cell)
+            .map(|selection| (selection, true))
+            .unwrap_or_else(|| (straight_line_selection(&self.document, start, cell), false));
+        self.ui.selection_hidden = false;
+        self.ui.selected = cell;
+        self.ui.visible_layer = cell.layer;
+        self.ui.selection = selection;
+        self.ui.status = format!(
+            "{}: Geo {},{} → {},{} ({} células).",
+            if followed_strip {
+                "Faixa contínua selecionada"
+            } else {
+                "Linha direta selecionada"
+            },
+            start.x,
+            start.y,
+            cell.x,
+            cell.y,
+            self.ui.selection.len()
+        );
+        self.overlay_dirty = true;
+    }
+}
